@@ -27,8 +27,11 @@
 }
 
 .brand-mark {
-  width: 30px;
-  height: 30px;
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  display: block;
+  object-fit: cover;
   flex-shrink: 0;
 }
 
@@ -700,13 +703,14 @@ mark.search-hl {
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  box-shadow: var(--shadow-card);
+  box-shadow: var(--shadow-card), inset 0 1px 0 rgba(255, 255, 255, 0.08);
   min-width: 0;
-  transition: border-color 150ms ease;
+  transition: border-color 160ms ease, box-shadow 180ms ease;
 }
 
 .map-card-v3:hover {
   border-color: var(--border-strong);
+  box-shadow: var(--shadow-elevated), inset 0 1px 0 rgba(255, 255, 255, 0.12);
 }
 
 .map-card-media {
@@ -715,7 +719,17 @@ mark.search-hl {
   height: 112px;
   overflow: hidden;
   background: var(--bg-inset);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   flex-shrink: 0;
+}
+
+.map-card-media::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  pointer-events: none;
+  z-index: 2;
 }
 
 .map-card-v3.tall .map-card-media {
@@ -728,11 +742,14 @@ mark.search-hl {
   object-fit: cover;
   object-position: center;
   display: block;
-  transition: transform 320ms ease;
+  filter: contrast(1.04) saturate(1.06);
+  will-change: transform;
+  transition: transform 420ms cubic-bezier(0.22, 1, 0.36, 1), filter 300ms ease;
 }
 
 .map-card-v3:hover .map-card-img {
-  transform: scale(1.02);
+  transform: scale(1.035);
+  filter: contrast(1.06) saturate(1.09);
 }
 
 .map-card-fallback {
@@ -747,8 +764,8 @@ mark.search-hl {
   left: 0;
   right: 0;
   bottom: 0;
-  height: 30%;
-  background: linear-gradient(180deg, rgba(17, 19, 25, 0) 0%, rgba(17, 19, 25, 0.98) 100%);
+  height: 36%;
+  background: linear-gradient(180deg, rgba(17, 19, 25, 0) 0%, rgba(17, 19, 25, 0.64) 60%, #111319 100%);
   pointer-events: none;
   z-index: 1;
 }
@@ -762,7 +779,7 @@ mark.search-hl {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  z-index: 2;
+  z-index: 3;
 }
 
 .map-mode-pill {
@@ -773,26 +790,30 @@ mark.search-hl {
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 500;
-  background: rgba(9, 10, 14, 0.74);
+  background: rgba(9, 10, 14, 0.64);
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.28);
 }
 
 .map-action-pill {
-  border: 1px solid rgba(255, 255, 255, 0.11);
-  background: rgba(9, 10, 14, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background: rgba(9, 10, 14, 0.62);
+  -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
   color: var(--text-primary);
   padding: 3px 9px;
   border-radius: 6px;
   font-size: 11.5px;
   font-weight: 500;
-  transition: background 130ms ease, border-color 130ms ease;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08), 0 4px 12px rgba(0, 0, 0, 0.28);
+  transition: background 140ms ease, border-color 140ms ease;
 }
 
 .map-action-pill:hover {
-  background: rgba(17, 19, 25, 0.94);
-  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(17, 19, 25, 0.88);
+  border-color: rgba(255, 255, 255, 0.24);
 }
 
 .map-card-body {
@@ -865,6 +886,7 @@ mark.search-hl {
   height: 164px;
   overflow: hidden;
   background: var(--bg-inset);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
 }
 
 .profile-banner-img {
@@ -872,7 +894,8 @@ mark.search-hl {
   height: 100%;
   object-fit: cover;
   object-position: center 22%;
-  opacity: 0.86;
+  opacity: 0.9;
+  filter: contrast(1.03) saturate(1.05);
   display: block;
 }
 
@@ -881,9 +904,22 @@ mark.search-hl {
   inset: 0;
   pointer-events: none;
   z-index: 1;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   background:
-    linear-gradient(180deg, rgba(9, 10, 14, 0.24) 0%, rgba(9, 10, 14, 0.14) 44%, rgba(17, 19, 25, 0.99) 100%),
-    linear-gradient(90deg, rgba(9, 10, 14, 0.36) 0%, rgba(9, 10, 14, 0.06) 46%, rgba(9, 10, 14, 0.16) 100%);
+    linear-gradient(
+      180deg,
+      rgba(9, 10, 14, 0.3) 0%,
+      rgba(9, 10, 14, 0.08) 38%,
+      rgba(17, 19, 25, 0.64) 76%,
+      #111319 100%
+    ),
+    linear-gradient(
+      90deg,
+      rgba(17, 19, 25, 0.54) 0%,
+      rgba(17, 19, 25, 0.08) 30%,
+      rgba(17, 19, 25, 0.04) 68%,
+      rgba(17, 19, 25, 0.42) 100%
+    );
 }
 
 .profile-banner-topbar {
@@ -909,7 +945,7 @@ mark.search-hl {
   object-position: bottom right;
   z-index: 2;
   pointer-events: none;
-  filter: drop-shadow(0 8px 20px rgba(0, 0, 0, 0.56));
+  filter: drop-shadow(0 14px 28px rgba(0, 0, 0, 0.72));
 }
 
 .profile-identity-bar {
@@ -924,6 +960,7 @@ mark.search-hl {
 }
 
 .profile-avatar-box {
+  position: relative;
   width: 80px;
   height: 80px;
   border-radius: 14px;
@@ -931,10 +968,19 @@ mark.search-hl {
   background: var(--bg-surface-2);
   overflow: hidden;
   flex-shrink: 0;
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5);
+  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.5), inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+.profile-avatar-box::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
+  pointer-events: none;
 }
 
 .profile-avatar-box.online {
@@ -945,15 +991,16 @@ mark.search-hl {
 .profile-avatar-box img {
   width: 100%;
   height: 100%;
-  object-fit: contain;
-  object-position: center;
+  object-fit: cover;
+  object-position: center 15%;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   display: block;
 }
 
 .profile-avatar-box img.cover,
 .profile-avatar-box.cover img {
   object-fit: cover;
-  object-position: top center;
+  object-position: center 15%;
 }
 
 /* Clean Underline Sub-Tabs */
@@ -1480,20 +1527,25 @@ button.teammate-row:active {
   border-radius: var(--radius-md);
   border: 1px solid var(--border-subtle);
   background: rgba(255, 255, 255, 0.02);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07);
   display: flex;
   flex-direction: column;
-  transition: border-color 140ms ease, background 140ms ease;
+  transition: border-color 160ms ease, background 160ms ease, box-shadow 180ms ease;
 }
 
 .legend-portrait-card:hover {
   border-color: var(--border-strong);
   background: rgba(255, 255, 255, 0.032);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 8px 24px rgba(0, 0, 0, 0.34);
 }
 
 .legend-portrait-stage {
   position: relative;
   height: 132px;
-  background: radial-gradient(circle at 50% 90%, rgba(255, 255, 255, 0.04), var(--bg-inset) 78%);
+  background:
+    radial-gradient(ellipse 72% 68% at 50% 88%, rgba(255, 255, 255, 0.075) 0%, rgba(255, 255, 255, 0.02) 48%, var(--bg-inset) 84%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.035) 0%, rgba(255, 255, 255, 0) 36%);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
   display: flex;
   align-items: flex-end;
   justify-content: center;
@@ -1509,8 +1561,15 @@ button.teammate-row:active {
   height: auto;
   object-fit: contain;
   object-position: bottom center;
-  filter: drop-shadow(0 6px 14px rgba(0, 0, 0, 0.52));
+  transform-origin: bottom center;
+  filter: contrast(1.03) saturate(1.05) drop-shadow(0 10px 18px rgba(0, 0, 0, 0.62));
+  transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1), filter 260ms ease;
   display: block;
+}
+
+.legend-portrait-card:hover .legend-portrait-stage img {
+  transform: scale(1.045) translateY(-2px);
+  filter: contrast(1.05) saturate(1.08) drop-shadow(0 14px 24px rgba(0, 0, 0, 0.72));
 }
 
 .legend-portrait-body {
@@ -1877,8 +1936,9 @@ button.teammate-row:active {
   height: 34px;
   border-radius: 8px;
   object-fit: cover;
-  object-position: top center;
-  border: 1px solid var(--border-subtle);
+  object-position: center 15%;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   background: var(--bg-inset);
   flex-shrink: 0;
   display: block;
@@ -1889,8 +1949,9 @@ button.teammate-row:active {
   height: 48px;
   border-radius: 10px;
   object-fit: cover;
-  object-position: top center;
-  border: 1px solid var(--border-subtle);
+  object-position: center 15%;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08);
   background: var(--bg-inset);
   flex-shrink: 0;
   display: block;

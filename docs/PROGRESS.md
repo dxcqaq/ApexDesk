@@ -35,9 +35,9 @@
 
 | 产物 | 本地路径 | 大小 | SHA-256 | 签名状态 | WebView2 前提 |
 | --- | --- | ---: | --- | --- | --- |
-| 绿色可执行文件 | `src-tauri/target/release/apexdesk.exe` | 17,913,856 B (17.08 MiB) | `0F36347DFE8A095039DC3FCB4F35199D7FCBFC847C6CB32616EB199BB7300467` | 未签名 | 需系统已装 WebView2 Runtime |
-| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/ApexDesk_0.5.0_x64-setup.exe` | 4,715,095 B (4.50 MiB) | `19166A3DBB0D92D38536FB6E4039DCF28BEE39B3FC5CB0CB65F460826E0BBFAA` | 未签名 | 内置 `downloadBootstrapper`，缺失时自动引导安装 |
-| MSI 安装包 | `src-tauri/target/release/bundle/msi/ApexDesk_0.5.0_x64_en-US.msi` | 6,647,808 B (6.34 MiB) | `45130282B9D4AE66E4883CD6D4FA4931A929CC9666226D8BAD5D1EE6D7398A31` | 未签名 | 内置 `downloadBootstrapper`，缺失时自动引导安装 |
+| 绿色可执行文件 | `src-tauri/target/release/apexdesk.exe` | 17,938,432 B (17.11 MiB) | `D58B21933EB4245040BCDB3778D2D1244E7CA889AA33AAECC234CCD530207E75` | 未签名 | 需系统已装 WebView2 Runtime |
+| NSIS 安装包 | `src-tauri/target/release/bundle/nsis/ApexDesk_0.5.0_x64-setup.exe` | 4,742,779 B (4.52 MiB) | `75F5E462D5D24B8D4A8CE1682E1C96D00357DE7D01ADA9E72754859FA9EFCDE7` | 未签名 | 内置 `downloadBootstrapper`，缺失时自动引导安装 |
+| MSI 安装包 | `src-tauri/target/release/bundle/msi/ApexDesk_0.5.0_x64_en-US.msi` | 6,680,576 B (6.37 MiB) | `7B702CD1F62E8A2293E21A5D5ED64A1618285CD28C11DA78715CD956C8E6B96C` | 未签名 | 内置 `downloadBootstrapper`，缺失时自动引导安装 |
 
 ## 实机桌面端截图
 
