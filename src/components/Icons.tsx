@@ -1,139 +1,16 @@
-import { useId } from 'react';
+import brandIconUrl from '../assets/brand-icon.png';
 
 export function BrandMark() {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const bgId = `bm-bg-${uid}`;
-  const rimId = `bm-rim-${uid}`;
-  const glowId = `bm-glow-${uid}`;
-  const sheenId = `bm-sheen-${uid}`;
-  const crestLeftId = `bm-cl-${uid}`;
-  const crestRightId = `bm-cr-${uid}`;
-  const jadeId = `bm-jade-${uid}`;
-  const jadeAuraId = `bm-jaura-${uid}`;
-
   return (
-    <svg
-      className="brand-mark"
-      viewBox="0 0 36 36"
-      fill="none"
-      shapeRendering="geometricPrecision"
+    <img
+      src={brandIconUrl}
+      alt=""
       aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id={bgId} x1="4" y1="2" x2="32" y2="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#1e273c" />
-          <stop offset="52%" stopColor="#121826" />
-          <stop offset="100%" stopColor="#090d16" />
-        </linearGradient>
-        <linearGradient id={rimId} x1="2" y1="2" x2="34" y2="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ff6b78" stopOpacity="0.82" />
-          <stop offset="42%" stopColor="#ff3b47" stopOpacity="0.44" />
-          <stop offset="76%" stopColor="#3b4968" stopOpacity="0.55" />
-          <stop offset="100%" stopColor="#10e5b5" stopOpacity="0.42" />
-        </linearGradient>
-        <radialGradient id={glowId} cx="50%" cy="46%" r="48%">
-          <stop offset="0%" stopColor="#ff3b47" stopOpacity="0.28" />
-          <stop offset="65%" stopColor="#ff3b47" stopOpacity="0.06" />
-          <stop offset="100%" stopColor="#ff3b47" stopOpacity="0" />
-        </radialGradient>
-        <linearGradient id={sheenId} x1="18" y1="2" x2="18" y2="18" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ffffff" stopOpacity="0.11" />
-          <stop offset="100%" stopColor="#ffffff" stopOpacity="0" />
-        </linearGradient>
-        <linearGradient id={crestLeftId} x1="9" y1="7" x2="18" y2="27" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ff7a84" />
-          <stop offset="48%" stopColor="#ff3b47" />
-          <stop offset="100%" stopColor="#d61e30" />
-        </linearGradient>
-        <linearGradient id={crestRightId} x1="18" y1="7" x2="28" y2="27" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#ff4c58" />
-          <stop offset="55%" stopColor="#dc2032" />
-          <stop offset="100%" stopColor="#9c1222" />
-        </linearGradient>
-        <linearGradient id={jadeId} x1="13" y1="25" x2="23" y2="25" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#66ffe8" />
-          <stop offset="50%" stopColor="#10e5b5" />
-          <stop offset="100%" stopColor="#07b590" />
-        </linearGradient>
-        <radialGradient id={jadeAuraId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="#10e5b5" stopOpacity="0.42" />
-          <stop offset="65%" stopColor="#10e5b5" stopOpacity="0.1" />
-          <stop offset="100%" stopColor="#10e5b5" stopOpacity="0" />
-        </radialGradient>
-      </defs>
-
-      {/* Sculpted dark carbon rounded badge with metallic bevel border */}
-      <rect
-        x="1.25"
-        y="1.25"
-        width="33.5"
-        height="33.5"
-        rx="9"
-        fill={`url(#${bgId})`}
-        stroke={`url(#${rimId})`}
-        strokeWidth="1.25"
-      />
-
-      {/* Crisp inner bevel highlight & top specular sheen */}
-      <rect
-        x="2.65"
-        y="2.65"
-        width="30.7"
-        height="30.7"
-        rx="7.6"
-        fill={`url(#${sheenId})`}
-        stroke="#ffffff"
-        strokeOpacity="0.085"
-        strokeWidth="0.75"
-      />
-
-      {/* Ambient crimson core glow */}
-      <ellipse cx="18" cy="17.5" rx="11.5" ry="10.5" fill={`url(#${glowId})`} />
-
-      {/* Subtle shadow under A-crest */}
-      <polygon
-        points="18,7.2 29.2,27.2 23.6,27.2 18,15.8 12.4,27.2 6.8,27.2"
-        fill="#05070c"
-        fillOpacity="0.52"
-      />
-
-      {/* Sculpted metallic crimson A-crest (dual-facet 3D geometry) */}
-      <polygon points="18,6 18,14.7 12.5,26.3 7.1,26.3" fill={`url(#${crestLeftId})`} />
-      <polygon points="18,6 28.9,26.3 23.5,26.3 18,14.7" fill={`url(#${crestRightId})`} />
-
-      {/* Crisp inner metallic highlight stroke along crest ridges */}
-      <polyline
-        points="8.8,25.6 18,7.4 27.2,25.6"
-        fill="none"
-        stroke="#ffd9dd"
-        strokeOpacity="0.48"
-        strokeWidth="0.75"
-        strokeLinejoin="round"
-      />
-      <line
-        x1="18"
-        y1="6.4"
-        x2="18"
-        y2="14.5"
-        stroke="#ffe8eb"
-        strokeOpacity="0.38"
-        strokeWidth="0.65"
-      />
-
-      {/* Jade telemetry bar + soft radial bloom */}
-      <ellipse cx="18" cy="25.6" rx="7.6" ry="3.8" fill={`url(#${jadeAuraId})`} />
-      <rect x="13.6" y="24.2" width="8.8" height="2.8" rx="1.4" fill={`url(#${jadeId})`} />
-      <line
-        x1="15.1"
-        y1="24.9"
-        x2="20.9"
-        y2="24.9"
-        stroke="#ffffff"
-        strokeOpacity="0.5"
-        strokeWidth="0.55"
-        strokeLinecap="round"
-      />
-    </svg>
+      className="brand-mark"
+      width={34}
+      height={34}
+      draggable={false}
+    />
   );
 }
 
