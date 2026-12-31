@@ -8,7 +8,7 @@ interface SettingsViewProps {
   apiKeyStatus: ApiKeyStatus | null;
   storageStatus: StorageStatus | null;
   onUpdateSettings: (next: AppSettings) => Promise<void>;
-  onSaveApiKey: (rawKey: string) => Promise<void>;
+  onSaveApiKey: (rawKey: string) => Promise<boolean | void>;
   onClearApiKey: () => Promise<void>;
   onClearData: (scope: ClearScope) => Promise<void>;
   onOpenApiPortal?: () => void;
@@ -46,16 +46,29 @@ export function SettingsView({
   const [pendingScope, setPendingScope] = useState<ClearScope | null>(null);
   const [keyInput, setKeyInput] = useState('');
   const [savingKey, setSavingKey] = useState(false);
+  const [clearingKey, setClearingKey] = useState(false);
 
   async function handleSaveKey(e?: FormEvent) {
     e?.preventDefault();
-    if (!keyInput.trim() || savingKey) return;
+    if (!keyInput.trim() || savingKey || clearingKey) return;
     setSavingKey(true);
     try {
-      await onSaveApiKey(keyInput.trim());
-      setKeyInput('');
+      const ok = await onSaveApiKey(keyInput.trim());
+      if (ok !== false) {
+        setKeyInput('');
+      }
     } finally {
       setSavingKey(false);
+    }
+  }
+
+  async function handleClearKey() {
+    if (clearingKey || savingKey) return;
+    setClearingKey(true);
+    try {
+      await onClearApiKey();
+    } finally {
+      setClearingKey(false);
     }
   }
 
@@ -114,7 +127,7 @@ export function SettingsView({
           <button
             type="submit"
             className="btn btn-primary"
-            disabled={savingKey || !keyInput.trim()}
+            disabled={savingKey || clearingKey || !keyInput.trim()}
           >
             {savingKey ? '保存中…' : '保存至本机'}
           </button>
@@ -122,9 +135,10 @@ export function SettingsView({
             <button
               type="button"
               className="btn btn-danger"
-              onClick={() => void onClearApiKey()}
+              disabled={clearingKey || savingKey}
+              onClick={() => void handleClearKey()}
             >
-              移除本机 Key
+              {clearingKey ? '移除中…' : '移除本机 Key'}
             </button>
           )}
         </form>
@@ -194,7 +208,7 @@ export function SettingsView({
               <h4 style={{ margin: '0 0 8px', fontSize: 13, fontWeight: 600, color: 'var(--rp-pos)' }}>
                 配置 API Key 后可查（官方实时全量数据）
               </h4>
-              <ul>
+              <ul className="api-scope-list">
                 <li>全平台（PC / PS4 / Xbox / Switch）按 EA ID 或数字 UID 直查玩家实时档案</li>
                 <li>
                   官方头像、全幅英雄横幅与全身立绘、俱乐部标签、等级与声望进度、实时在线状态与封禁状态
@@ -219,7 +233,7 @@ export function SettingsView({
               >
                 不配置 Key 也能查（公开榜单与本地工具）
               </h4>
-              <ul>
+              <ul className="api-scope-list">
                 <li>PC / PS4 / Xbox Top 750 实时猎杀排行榜与点击直查</li>
                 <li>「实时车队」进行中对局与确认同队队友侦察（自动记录近期观测到的同队队友）</li>
                 <li>榜内玩家 7 日排位明细、RP 走势、上分会话分析、单/双/三排分布与历史赛季段位</li>

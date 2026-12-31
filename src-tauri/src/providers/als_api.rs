@@ -1,14 +1,16 @@
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use chrono::{TimeZone, Utc};
 use serde_json::Value;
+use url::Url;
 
 use crate::domain::{
-    BadgeItem, BanStatus, CareerTotals, DataNamespace, EquippedTracker, EvidenceItem, History,
-    HistoryUnavailableReason, LegendCosmetics, LegendSummaryCard, LookupKind, LookupRequest,
-    MapRotationSnapshot, Platform, PlatformPredatorCap, PlayerRef, PredatorCapSnapshot,
-    RealtimePresence, RotationMode, RotationStatus, ServerGroupStatus, ServerRegionStatus,
-    ServerStatusSnapshot, Snapshot, SourceId, SquadStatus, SCHEMA_VERSION,
+    format_rank_zh, BadgeItem, BanStatus, CareerTotals, DataNamespace, EquippedTracker,
+    EvidenceItem, History, HistoryUnavailableReason, LegendCosmetics, LegendSummaryCard,
+    LookupKind, LookupRequest, MapRotationSnapshot, Platform, PlatformPredatorCap, PlayerRef,
+    PredatorCapSnapshot, RealtimePresence, RotationMode, RotationStatus, ServerGroupStatus,
+    ServerRegionStatus, ServerStatusSnapshot, Snapshot, SourceId, SquadStatus, SCHEMA_VERSION,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
@@ -16,21 +18,31 @@ use crate::providers::HttpTransport;
 
 pub const ALS_API_HOST: &str = "https://api.mozambiquehe.re";
 
+pub fn build_bridge_url(req: &LookupRequest) -> Result<String, AppError> {
+    let mut url = Url::parse(&format!("{ALS_API_HOST}/bridge"))
+        .map_err(|_| AppError::invalid_input("ALS API 请求地址构造失败。"))?;
+    {
+        let mut qp = url.query_pairs_mut();
+        match req.kind {
+            LookupKind::AlsProfileKey | LookupKind::VerifiedUid => {
+                qp.append_pair("uid", &req.query);
+            }
+            LookupKind::EaName => {
+                qp.append_pair("player", &req.query);
+            }
+        }
+        qp.append_pair("platform", req.platform.as_str());
+    }
+    Ok(url.into())
+}
+
 pub async fn fetch_bridge_snapshot(
     transport: &dyn HttpTransport,
     req: &LookupRequest,
     api_key: &str,
 ) -> Result<Snapshot, AppError> {
     let plat = req.platform.as_str();
-    let url = match req.kind {
-        LookupKind::AlsProfileKey | LookupKind::VerifiedUid => {
-            format!("{ALS_API_HOST}/bridge?uid={}&platform={plat}", req.query)
-        }
-        LookupKind::EaName => {
-            let encoded = crate::domain::encode_path_segment(&req.query);
-            format!("{ALS_API_HOST}/bridge?player={encoded}&platform={plat}")
-        }
-    };
+    let url = build_bridge_url(req)?;
 
     let resp = transport.get_with_auth(&url, Some(api_key)).await?;
     if resp.status == 429 {
@@ -282,13 +294,12 @@ pub fn parse_bridge_json(
         })
         .unwrap_or_default();
 
-    all_legends.sort_by(|a, b| {
-        let a_score = primary_legend_score(a);
-        let b_score = primary_legend_score(b);
-        b_score
-            .cmp(&a_score)
-            .then_with(|| b.trackers.len().cmp(&a.trackers.len()))
-            .then_with(|| a.name.cmp(&b.name))
+    all_legends.sort_by_cached_key(|card| {
+        (
+            Reverse(primary_legend_score(card)),
+            Reverse(card.trackers.len()),
+            card.name.clone(),
+        )
     });
 
     // Career totals
@@ -411,6 +422,12 @@ pub async fn fetch_all_rotations_api(
             resp.retry_after_s,
         ));
     }
+    if resp.status == 401 || resp.status == 403 {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "ALS API Key 无效或无权访问，请在“设置”中核对本机 API Key。",
+        ));
+    }
     if resp.status >= 400 {
         return Err(AppError::new(
             ErrorCode::SourceChanged,
@@ -426,6 +443,9 @@ pub fn parse_maprotation_v2_json(
 ) -> Result<Vec<MapRotationSnapshot>, AppError> {
     let root: Value = serde_json::from_str(body)
         .map_err(|_| AppError::new(ErrorCode::SourceChanged, "地图轮换 JSON 解析失败。"))?;
+    if let Some(err_str) = root.get("Error").and_then(Value::as_str) {
+        return Err(map_als_api_error_field(err_str));
+    }
     let fetched_at_utc = now_utc.to_rfc3339();
 
     let mapping = [
@@ -512,6 +532,12 @@ pub async fn fetch_predator_cap(
             resp.retry_after_s,
         ));
     }
+    if resp.status == 401 || resp.status == 403 {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "ALS API Key 无效或无权访问，请在“设置”中核对本机 API Key。",
+        ));
+    }
     if resp.status >= 400 {
         return Err(AppError::new(
             ErrorCode::SourceChanged,
@@ -527,6 +553,9 @@ pub fn parse_predator_cap_json(
 ) -> Result<PredatorCapSnapshot, AppError> {
     let root: Value = serde_json::from_str(body)
         .map_err(|_| AppError::new(ErrorCode::SourceChanged, "猎杀门槛 JSON 解析失败。"))?;
+    if let Some(err_str) = root.get("Error").and_then(Value::as_str) {
+        return Err(map_als_api_error_field(err_str));
+    }
     let rp = root
         .get("RP")
         .ok_or_else(|| AppError::new(ErrorCode::SourceChanged, "猎杀门槛缺少 RP 字段。"))?;
@@ -599,7 +628,7 @@ pub fn parse_servers_json(
     let root: Value = serde_json::from_str(body)
         .map_err(|_| AppError::new(ErrorCode::SourceChanged, "服务器状态 JSON 解析失败。"))?;
     if let Some(err_str) = root.get("Error").and_then(Value::as_str) {
-        return Err(AppError::new(ErrorCode::SourceChanged, err_str));
+        return Err(map_als_api_error_field(err_str));
     }
 
     let group_specs = [
@@ -738,10 +767,40 @@ fn parse_tracker_array(val: &Value) -> Vec<EquippedTracker> {
         .unwrap_or_default()
 }
 
+fn map_als_api_error_field(err_str: &str) -> AppError {
+    let low = err_str.to_ascii_lowercase();
+    if low.contains("rate") || low.contains("slow down") {
+        AppError::rate_limited("API 触发限流，请几秒后重试。", Some(5))
+    } else if low.contains("api key") || low.contains("unauthorized") || low.contains("forbidden") {
+        AppError::new(
+            ErrorCode::VerificationRequired,
+            "本机 API Key 鉴权失败，请在“设置”中重新配置有效 Key。",
+        )
+    } else {
+        AppError::new(ErrorCode::SourceChanged, err_str)
+    }
+}
+
+fn parse_u64_commas(raw: &str) -> Option<u64> {
+    let mut acc: u64 = 0;
+    let mut has_digit = false;
+    for b in raw.trim().bytes() {
+        if b == b',' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        has_digit = true;
+        acc = acc.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    has_digit.then_some(acc)
+}
+
 fn primary_legend_score(card: &LegendSummaryCard) -> u64 {
     card.trackers
         .iter()
-        .filter_map(|t| t.value.replace(',', "").parse::<u64>().ok())
+        .filter_map(|t| parse_u64_commas(&t.value))
         .max()
         .unwrap_or(0)
 }
@@ -751,14 +810,10 @@ fn sum_total_fields(total_obj: &Value, keys: &[&str]) -> Option<u64> {
     let mut found = false;
     for k in keys {
         if let Some(v) = total_obj.get(*k).and_then(|o| {
-            o.get("value").and_then(|v| {
-                v.as_u64().or_else(|| {
-                    v.as_str()
-                        .and_then(|s| s.trim().replace(',', "").parse::<u64>().ok())
-                })
-            })
+            o.get("value")
+                .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(parse_u64_commas)))
         }) {
-            sum += v;
+            sum = sum.saturating_add(v);
             found = true;
         }
     }
@@ -808,42 +863,6 @@ fn translate_presence(raw: &str) -> String {
         "在线".into()
     } else {
         raw.trim().to_string()
-    }
-}
-
-fn format_rank_zh(rank_name: &str, div: i32, ladder_pos: i32) -> Option<String> {
-    let trimmed = rank_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let roman = match div {
-        1 => "I",
-        2 => "II",
-        3 => "III",
-        4 => "IV",
-        _ => "",
-    };
-    let zh = match trimmed.to_ascii_lowercase().as_str() {
-        "rookie" => "菜鸟",
-        "bronze" => "青铜",
-        "silver" => "白银",
-        "gold" => "黄金",
-        "platinum" => "白金",
-        "diamond" => "钻石",
-        "master" => return Some("大师".into()),
-        "apex predator" => {
-            if ladder_pos > 0 {
-                return Some(format!("Apex 猎杀者 #{ladder_pos}"));
-            }
-            return Some("Apex 猎杀者".into());
-        }
-        "unranked" | "no game this split" => return Some("未定级".into()),
-        _ => return Some(trimmed.to_string()),
-    };
-    if roman.is_empty() {
-        Some(zh.to_string())
-    } else {
-        Some(format!("{zh} {roman}"))
     }
 }
 
@@ -1067,5 +1086,57 @@ mod tests {
         assert_eq!(status.groups[4].regions[0].response_ms, -1);
         assert_eq!(status.groups[4].regions[1].status, "DOWN");
         assert!(status.groups.iter().all(|g| g.group_name != "selfCoreTest"));
+    }
+
+    #[test]
+    fn bridge_url_encodes_query_injection_chars_safely() {
+        let req_amp = LookupRequest {
+            request_id: "q1".into(),
+            query: "A&B=C&platform=X1".into(),
+            kind: LookupKind::EaName,
+            platform: Platform::Pc,
+            mode: DataMode::Live,
+            refresh: false,
+        };
+        let url_amp = build_bridge_url(&req_amp).unwrap();
+        let parsed = Url::parse(&url_amp).unwrap();
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(
+            pairs,
+            vec![
+                ("player".into(), "A&B=C&platform=X1".into()),
+                ("platform".into(), "PC".into()),
+            ]
+        );
+        assert!(url_amp.contains("player=A%26B%3DC%26platform%3DX1&platform=PC"));
+
+        let req_plus = LookupRequest {
+            request_id: "q2".into(),
+            query: "A+B".into(),
+            kind: LookupKind::EaName,
+            platform: Platform::Ps4,
+            mode: DataMode::Live,
+            refresh: false,
+        };
+        let url_plus = build_bridge_url(&req_plus).unwrap();
+        assert!(url_plus.contains("player=A%2BB&platform=PS4"));
+    }
+
+    #[test]
+    fn api_json_error_fields_map_properly_across_endpoints() {
+        let auth_err = r#"{"Error": "Invalid API key"}"#;
+        let e1 = parse_maprotation_v2_json(auth_err, Utc::now()).unwrap_err();
+        assert_eq!(e1.code, ErrorCode::VerificationRequired);
+        let e2 = parse_predator_cap_json(auth_err, "2026-12-31T00:00:00Z").unwrap_err();
+        assert_eq!(e2.code, ErrorCode::VerificationRequired);
+        let e3 = parse_servers_json(auth_err, "2026-12-31T00:00:00Z").unwrap_err();
+        assert_eq!(e3.code, ErrorCode::VerificationRequired);
+
+        let rate_err = r#"{"Error": "Slow down, rate limit exceeded"}"#;
+        let r1 = parse_predator_cap_json(rate_err, "2026-12-31T00:00:00Z").unwrap_err();
+        assert_eq!(r1.code, ErrorCode::RateLimited);
     }
 }

@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { SafeImage } from './SafeImage';
 
 export type RankTierKey =
   | 'rookie'
@@ -21,15 +22,38 @@ export interface RankVisualTheme {
   bgSoft: string;
 }
 
+const OFFICIAL_RANK_ASSET_BASE = 'https://api.mozambiquehe.re/assets/ranks';
+
+const ARABIC_TO_ROMAN: Record<string, 'I' | 'II' | 'III' | 'IV'> = {
+  '1': 'I',
+  '2': 'II',
+  '3': 'III',
+  '4': 'IV',
+};
+
+const ROMAN_TO_ARABIC: Record<string, number> = {
+  I: 1,
+  II: 2,
+  III: 3,
+  IV: 4,
+};
+
+function parseRankDivision(raw: string): 'I' | 'II' | 'III' | 'IV' | null {
+  const romanMatch = raw.match(/(?:^|[^#\dA-Za-z])(IV|III|II|I)(?=$|[^\dA-Za-z])/i);
+  if (romanMatch?.[1]) {
+    return romanMatch[1].toUpperCase() as 'I' | 'II' | 'III' | 'IV';
+  }
+  const arabicMatch = raw.match(/(?:^|[^#\dA-Za-z])([1-4])(?=$|[^\dA-Za-z])/);
+  if (arabicMatch?.[1]) {
+    return ARABIC_TO_ROMAN[arabicMatch[1]] ?? null;
+  }
+  return null;
+}
+
 export function resolveRankTheme(rank: string | null | undefined): RankVisualTheme {
   const raw = (rank ?? '').trim();
   const lower = raw.toLowerCase();
-
-  let division: string | null = null;
-  const divMatch = raw.match(/\b(IV|III|II|I)\b/);
-  if (divMatch) {
-    division = divMatch[1] ?? null;
-  }
+  const division = parseRankDivision(raw);
 
   if (raw.includes('猎杀') || lower.includes('predator')) {
     return {
@@ -64,7 +88,7 @@ export function resolveRankTheme(rank: string | null | undefined): RankVisualThe
       bgSoft: 'rgba(59, 130, 246, 0.13)',
     };
   }
-  if (raw.includes('白金') || lower.includes('platinum')) {
+  if (raw.includes('白金') || raw.includes('铂金') || lower.includes('platinum')) {
     return {
       tier: 'platinum',
       division,
@@ -108,7 +132,7 @@ export function resolveRankTheme(rank: string | null | undefined): RankVisualThe
       bgSoft: 'rgba(217, 138, 84, 0.11)',
     };
   }
-  if (raw.includes('菜鸟') || lower.includes('rookie')) {
+  if (raw.includes('菜鸟') || raw.includes('新秀') || lower.includes('rookie')) {
     return {
       tier: 'rookie',
       division,
@@ -128,6 +152,31 @@ export function resolveRankTheme(rank: string | null | undefined): RankVisualThe
     border: 'rgba(100, 116, 139, 0.35)',
     bgSoft: 'rgba(100, 116, 139, 0.09)',
   };
+}
+
+/**
+ * Resolves the official Apex Legends in-game rank PNG icon URL hosted on
+ * `https://api.mozambiquehe.re/assets/ranks/` for any localized or English rank label.
+ */
+export function resolveOfficialRankImgUrl(rank: string | null | undefined): string | null {
+  const raw = (rank ?? '').trim();
+  if (!raw || raw === '未记录' || raw === '段位未记录') {
+    return null;
+  }
+
+  const theme = resolveRankTheme(raw);
+  if (theme.tier === 'predator') {
+    return `${OFFICIAL_RANK_ASSET_BASE}/apexpredator1.png`;
+  }
+  if (theme.tier === 'master') {
+    return `${OFFICIAL_RANK_ASSET_BASE}/master1.png`;
+  }
+  if (theme.tier === 'unranked') {
+    return `${OFFICIAL_RANK_ASSET_BASE}/unranked4.png`;
+  }
+
+  const divNum = theme.division ? (ROMAN_TO_ARABIC[theme.division] ?? 4) : 4;
+  return `${OFFICIAL_RANK_ASSET_BASE}/${theme.tier}${divNum}.png`;
 }
 
 interface RankPaletteExtras {
@@ -196,16 +245,15 @@ const TIER_PALETTE: Record<RankTierKey, RankPaletteExtras> = {
 
 export interface RankEmblemProps {
   rank: string | null | undefined;
+  imgUrl?: string | null;
   size?: number;
 }
 
 /**
- * Studio-crafted high-DPI metallic SVG esports rank emblem.
- * Deeper obsidian-titanium shield interior, dual-tone brushed metallic bevel rims,
- * precision faceted tier jewels/wings & cut-diamond division pips.
+ * Offline vector fallback crest used only when the official in-game rank PNG
+ * cannot be loaded (e.g. offline mode or unrecorded rank).
  */
-export function RankEmblem({ rank, size = 48 }: RankEmblemProps) {
-  const theme = resolveRankTheme(rank);
+function RankEmblemFallbackSvg({ theme, size }: { theme: RankVisualTheme; size: number }) {
   const extra = TIER_PALETTE[theme.tier];
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
 
@@ -587,5 +635,34 @@ export function RankEmblem({ rank, size = 48 }: RankEmblemProps) {
           );
         })}
     </svg>
+  );
+}
+
+/**
+ * Official Apex Legends in-game rank emblem (Predator skull-wings, Master, Diamond..Rookie PNG)
+ * powered by `api.mozambiquehe.re/assets/ranks/`, with graceful offline vector fallback.
+ */
+export function RankEmblem({ rank, imgUrl, size = 48 }: RankEmblemProps) {
+  const theme = resolveRankTheme(rank);
+  const normalizedImgUrl = imgUrl?.trim() || null;
+  const derivedUrl = resolveOfficialRankImgUrl(rank);
+  const primaryUrl = normalizedImgUrl || derivedUrl;
+  const secondaryUrl =
+    normalizedImgUrl && derivedUrl && normalizedImgUrl !== derivedUrl ? derivedUrl : undefined;
+
+  return (
+    <SafeImage
+      src={primaryUrl}
+      fallbackSrc={secondaryUrl}
+      alt=""
+      style={{
+        width: size,
+        height: size,
+        objectFit: 'contain',
+        flexShrink: 0,
+        filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.45))',
+      }}
+      fallback={<RankEmblemFallbackSvg theme={theme} size={size} />}
+    />
   );
 }

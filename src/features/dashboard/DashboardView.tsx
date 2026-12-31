@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 
 import {
   formatDurationMmSs,
@@ -6,6 +6,7 @@ import {
   formatMapName,
   formatSignedRp,
   formatThousands,
+  formatTierZh,
   translateGameMode,
   translateParty,
   translatePresenceText,
@@ -22,6 +23,7 @@ import type {
   RecentQueryEntry,
 } from '../../api/types';
 import { LegendAvatar } from '../../components/LegendAvatar';
+import { MapCountdown } from '../../components/MapCountdown';
 import { RankEmblem } from '../../components/RankEmblem';
 import { SafeImage } from '../../components/SafeImage';
 import { groupLobbyMembers, resolveLobbyHeat } from '../lobbies/LobbiesView';
@@ -48,22 +50,6 @@ export interface DashboardViewProps {
 }
 
 type DashboardTab = 'leaderboard' | 'lobbies' | 'recent';
-
-function formatCountdown(ms: number): string {
-  const sec = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(sec / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(h)}:${pad(m)}:${pad(s)}`;
-}
-
-function formatTierZh(tier: string): string {
-  const lower = tier.trim().toLowerCase();
-  if (lower.includes('predator')) return 'Apex 猎杀者';
-  if (lower.includes('master')) return '大师';
-  return tier;
-}
 
 function rankColor(rank: number): string {
   if (rank === 1) return '#fde047';
@@ -99,13 +85,7 @@ export function DashboardView({
   onGoSettings,
   onOpenImport,
 }: DashboardViewProps) {
-  const [nowMs, setNowMs] = useState(() => nowProvider());
   const [activeSubTab, setActiveSubTab] = useState<DashboardTab>('leaderboard');
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(nowProvider()), 1000);
-    return () => window.clearInterval(id);
-  }, [nowProvider]);
 
   const rankedMap = rotations.find((r) => r.mode === 'br_ranked') ?? null;
   const pubsMap = rotations.find((r) => r.mode === 'br_pubs') ?? null;
@@ -119,21 +99,14 @@ export function DashboardView({
         if (b.confirmed_stacks !== a.confirmed_stacks) return b.confirmed_stacks - a.confirmed_stacks;
         return b.pred_density - a.pred_density;
       })
-      .slice(0, 4);
+      .slice(0, 4)
+      .map((lobby) => ({
+        lobby,
+        grouped: groupLobbyMembers(lobby.members),
+      }));
   }, [liveLobbies]);
 
   function renderMapCard(label: string, accent: string, snap: MapRotationSnapshot | null) {
-    const startMs = snap?.start_utc ? Date.parse(snap.start_utc) : Number.NaN;
-    const endMs = snap?.end_utc ? Date.parse(snap.end_utc) : Number.NaN;
-    const hasEnd = Number.isFinite(endMs);
-    const hasWindow = Number.isFinite(startMs) && hasEnd && endMs > startMs;
-    const rem = hasEnd ? endMs - nowMs : null;
-    const expired = snap?.status === 'expired' || (rem !== null && rem <= 0);
-    const elapsedPct =
-      hasWindow && !expired
-        ? Math.min(100, Math.max(0, ((nowMs - startMs) / (endMs - startMs)) * 100))
-        : null;
-
     const mapTitle = snap?.current_map
       ? formatMapName(snap.current_map)
       : loadingDash
@@ -164,20 +137,14 @@ export function DashboardView({
             <div className="map-card-name" title={mapTitle}>
               {mapTitle}
             </div>
-            <div
-              className="map-card-countdown num-display"
-              style={{ color: expired ? 'var(--warn-amber)' : accent, marginTop: 6 }}
-            >
-              {!hasEnd ? '—' : expired ? '等待更新' : formatCountdown(rem ?? 0)}
-            </div>
-            {elapsedPct !== null && (
-              <div className="coverage-bar-track" aria-hidden="true">
-                <div
-                  className="coverage-bar-fill"
-                  style={{ width: `${elapsedPct}%`, background: accent }}
-                />
-              </div>
-            )}
+            <MapCountdown
+              startUtc={snap?.start_utc ?? null}
+              endUtc={snap?.end_utc ?? null}
+              status={snap?.status ?? 'unavailable'}
+              accent={accent}
+              variant="compact"
+              nowProvider={nowProvider}
+            />
           </div>
 
           <div className="map-card-footer">
@@ -187,7 +154,6 @@ export function DashboardView({
                 {snap?.next_map ? formatMapName(snap.next_map) : '—'}
               </strong>
             </span>
-            {elapsedPct !== null && <span className="num-display">{Math.round(elapsedPct)}%</span>}
           </div>
         </div>
       </article>
@@ -314,7 +280,7 @@ export function DashboardView({
                     flexShrink: 0,
                   }}
                 />
-                S31 · PC 猎杀线
+                PC 实时猎杀线
               </span>
               <button
                 type="button"
@@ -349,7 +315,7 @@ export function DashboardView({
                     : '实时同步官方 /predator 接口'}
                 </div>
               </div>
-              <RankEmblem rank="Apex 猎杀者" size={50} />
+              <RankEmblem rank="Apex 猎杀者" size={58} />
             </div>
           </div>
 
@@ -559,14 +525,7 @@ export function DashboardView({
                     return (
                       <tr
                         key={`${entry.rank}-${entry.profile_slug}`}
-                        tabIndex={0}
                         onClick={() => onSelectLeaderboardPlayer(entry)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter' || e.key === ' ') {
-                            e.preventDefault();
-                            onSelectLeaderboardPlayer(entry);
-                          }
-                        }}
                       >
                         <td>
                           <span
@@ -709,10 +668,10 @@ export function DashboardView({
             </div>
           ) : (
             <div className="lobby-grid" aria-label="热门实时猎杀车队">
-              {hotLobbies.map((lobby) => {
+              {hotLobbies.map(({ lobby, grouped }) => {
                 const heat = resolveLobbyHeat(lobby.difficulty_heat);
                 const heatColor = resolveHeatColor(lobby.difficulty_heat);
-                const { squads, solos } = groupLobbyMembers(lobby.members);
+                const { squads, solos } = grouped;
                 const lobbyPlatform = liveLobbies?.platform ?? 'PC';
                 const modeLabel = translateGameMode(lobby.game_mode);
 

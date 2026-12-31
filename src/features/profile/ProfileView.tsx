@@ -11,11 +11,13 @@ import {
   formatThousands,
   translateBadgeName,
   translateBanReason,
+  translateEvidenceModule,
   translateGameMode,
   translateParty,
   translatePresenceText,
   translateRarity,
   translateSessionStatus,
+  translateSourceId,
   translateSplitLabel,
   translateTrackerLabel,
 } from '../../api/legends';
@@ -239,18 +241,24 @@ export function ProfileView({
   }, [snapshot.player.profile_key]);
 
   const metrics = windowMode === 'recent5' ? snapshot.metrics : snapshot.metrics_all;
-  const allCards = snapshot.history.state === 'recorded' ? snapshot.history.cards : [];
-  const visibleCards = windowMode === 'recent5' ? allCards.slice(0, 5) : allCards;
+  const allCards = useMemo(
+    () => (snapshot.history.state === 'recorded' ? snapshot.history.cards : []),
+    [snapshot.history],
+  );
+  const visibleCards = useMemo(
+    () => (windowMode === 'recent5' ? allCards.slice(0, 5) : allCards),
+    [allCards, windowMode],
+  );
 
   const rankTheme = resolveRankTheme(snapshot.rank);
   const activeLegendMeta = resolveLegendMeta(snapshot.current_legend);
   const trackers = snapshot.equipped_trackers ?? [];
-  const allLegends = snapshot.all_legends ?? [];
+  const allLegends = useMemo(() => snapshot.all_legends ?? [], [snapshot.all_legends]);
   const accountBadges = snapshot.account_badges ?? [];
   const legendBadges = snapshot.legend_badges ?? [];
-  const grindSessions = snapshot.grind_sessions ?? [];
+  const grindSessions = useMemo(() => snapshot.grind_sessions ?? [], [snapshot.grind_sessions]);
   const rankedLegends = snapshot.ranked_legends ?? [];
-  const partyBreakdown = snapshot.party_breakdown ?? [];
+  const partyBreakdown = useMemo(() => snapshot.party_breakdown ?? [], [snapshot.party_breakdown]);
   const splitFinishes = snapshot.split_finishes ?? [];
   const liveSquad = snapshot.live_squad ?? null;
   const observedTeammates = snapshot.observed_teammates ?? [];
@@ -340,12 +348,17 @@ export function ProfileView({
 
   const hasNumericProfileKey = /^\d+$/.test(snapshot.player.profile_key);
   const isApexRanked = snapshot.player.source === 'apex_ranked';
-  const maxCardDamage = Math.max(
-    1,
-    ...visibleCards.map((c) => (c.damage !== null ? c.damage : 0)),
-  );
-  const windowPosCount = visibleCards.filter((c) => c.rp_delta > 0).length;
-  const windowNegCount = visibleCards.filter((c) => c.rp_delta < 0).length;
+  const { maxCardDamage, windowPosCount, windowNegCount } = useMemo(() => {
+    let maxDmg = 1;
+    let pos = 0;
+    let neg = 0;
+    for (const c of visibleCards) {
+      if (c.damage !== null && c.damage > maxDmg) maxDmg = c.damage;
+      if (c.rp_delta > 0) pos += 1;
+      else if (c.rp_delta < 0) neg += 1;
+    }
+    return { maxCardDamage: maxDmg, windowPosCount: pos, windowNegCount: neg };
+  }, [visibleCards]);
 
   const showLadderTag =
     snapshot.ladder_pos != null &&
@@ -759,7 +772,7 @@ export function ProfileView({
                   </span>
                 )}
                 <span className="hint-text">
-                  {profileEv?.source_label ?? snapshot.player.source} · {timeSummary}
+                  {profileEv?.source_label ?? translateSourceId(snapshot.player.source)} · {timeSummary}
                 </span>
               </div>
 
@@ -797,11 +810,7 @@ export function ProfileView({
 
           {/* Right: Rank Crest + Current RP */}
           <div className="rank-showcase">
-            <SafeImage
-              src={snapshot.rank_img_url}
-              alt={snapshot.rank ?? '段位徽章'}
-              fallback={<RankEmblem rank={snapshot.rank} size={56} />}
-            />
+            <RankEmblem rank={snapshot.rank} imgUrl={snapshot.rank_img_url} size={62} />
             <div>
               <div style={{ fontSize: 12.5, color: rankTheme.secondary, fontWeight: 600 }}>
                 {snapshot.rank ?? '段位未记录'}
@@ -1339,7 +1348,6 @@ export function ProfileView({
                       <span
                         className="tabular"
                         style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                        tabIndex={0}
                         aria-label={`伤害覆盖 ${metrics.damage.known_count}/${metrics.damage.sample_count}`}
                       >
                         {metrics.damage.known_count}/{metrics.damage.sample_count}
@@ -1361,7 +1369,6 @@ export function ProfileView({
                       <span
                         className="tabular"
                         style={{ fontSize: 11, color: 'var(--text-muted)' }}
-                        tabIndex={0}
                         aria-label={`击杀覆盖 ${metrics.kills.known_count}/${metrics.kills.sample_count}`}
                       >
                         {metrics.kills.known_count}/{metrics.kills.sample_count}
@@ -1441,7 +1448,6 @@ export function ProfileView({
                           return (
                             <tr
                               key={`${card.display_order}-${card.rp_delta}-${card.rp_after ?? 'na'}`}
-                              className={isGain ? 'row-gain' : 'row-loss'}
                               tabIndex={0}
                               onClick={() => onSelectCard(card)}
                               onKeyDown={(e) => {
@@ -2248,7 +2254,7 @@ export function ProfileView({
                           color: ev.stale ? 'var(--warn-amber)' : 'var(--text-secondary)',
                         }}
                       >
-                        {ev.source_label}（{ev.module}）
+                        {ev.source_label}（{translateEvidenceModule(ev.module)}）
                         {ev.fetched_at_utc ? ` · ${formatLocalDateTime(ev.fetched_at_utc)}` : ''}
                         {ev.stale ? ' · 缓存' : ''}
                       </span>
@@ -2410,12 +2416,7 @@ export function ProfileView({
                   const zhName = formatLegendName(leg.name);
                   return (
                     <article key={leg.name} className="legend-portrait-card">
-                      <div
-                        className="legend-portrait-stage"
-                        style={{
-                          background: `radial-gradient(circle at 50% 82%, ${legMeta.accentSoft}, rgba(10, 12, 18, 0.96) 76%)`,
-                        }}
-                      >
+                      <div className="legend-portrait-stage">
                         <SafeImage
                           src={leg.icon_url}
                           alt={`${zhName} 完整立绘`}

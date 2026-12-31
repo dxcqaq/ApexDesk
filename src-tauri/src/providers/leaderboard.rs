@@ -1,25 +1,108 @@
+use std::sync::OnceLock;
+
 use chrono::Utc;
 use scraper::{ElementRef, Html, Selector};
 use serde_json::Value;
 use url::Url;
 
 use crate::domain::{
-    CardOrigin, DataNamespace, EvidenceItem, GrindSession, History, LeaderboardEntry,
-    LeaderboardPage, LiveLobbiesSnapshot, LiveLobby, LiveSquadMatch, LobbyMember, PartyStat,
-    Platform, PlayerRef, RankedCard, RankedLegendStat, RankedOverview, RealtimePresence,
-    SearchSuggestion, Snapshot, SourceId, SplitFinish, SquadStatus, Teammates, SCHEMA_VERSION,
+    encode_path_segment, validate_apexranked_slug, CardOrigin, DataNamespace, EvidenceItem,
+    GrindSession, History, LeaderboardEntry, LeaderboardPage, LiveLobbiesSnapshot, LiveLobby,
+    LiveSquadMatch, LobbyMember, PartyStat, Platform, PlayerRef, RankedCard, RankedLegendStat,
+    RankedOverview, RealtimePresence, SearchSuggestion, Snapshot, SourceId, SplitFinish,
+    SquadStatus, Teammates, SCHEMA_VERSION,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
-use crate::providers::HttpTransport;
+use crate::providers::{is_verification_interstitial, HttpTransport};
 
 pub const APEXRANKED_ORIGIN: &str = "https://apexranked.com";
 
-fn apexranked_platform_param(platform: Platform) -> &'static str {
+struct LeaderboardSelectors {
+    row: Selector,
+    rank: Selector,
+    name: Selector,
+    tier: Selector,
+    avatar: Selector,
+    sub: Selector,
+    party: Selector,
+    last: Selector,
+    rp: Selector,
+    delta: Selector,
+    status: Selector,
+    hero_h1: Selector,
+    hero_av: Selector,
+    hero_meta_span: Selector,
+    presence: Selector,
+    games_tr: Selector,
+    td: Selector,
+    lg_name: Selector,
+    lg_img: Selector,
+    tele_card: Selector,
+    tele_val: Selector,
+    tele_child: Selector,
+    cutoff_probe: Selector,
+    sess_tr: Selector,
+    legends_tr: Selector,
+    party_tr: Selector,
+    table: Selector,
+    th: Selector,
+    tbody_tr: Selector,
+    tr: Selector,
+    split_heading: Selector,
+}
+
+static LB_SELECTORS: OnceLock<LeaderboardSelectors> = OnceLock::new();
+
+fn selectors() -> &'static LeaderboardSelectors {
+    LB_SELECTORS.get_or_init(|| LeaderboardSelectors {
+        row: Selector::parse("a.ar2-r").unwrap(),
+        rank: Selector::parse(".ar2-r__n").unwrap(),
+        name: Selector::parse(".ar2-r__nm b").unwrap(),
+        tier: Selector::parse(".ar2-r__nm em").unwrap(),
+        avatar: Selector::parse(".ar2-r__av img").unwrap(),
+        sub: Selector::parse(".ar2-r__sub").unwrap(),
+        party: Selector::parse(".ar2-party").unwrap(),
+        last: Selector::parse(".ar2-last").unwrap(),
+        rp: Selector::parse(".ar2-r__rp").unwrap(),
+        delta: Selector::parse(".ar2-r__d").unwrap(),
+        status: Selector::parse(".ar2-r__s em").unwrap(),
+        hero_h1: Selector::parse(".pl2-hero__id h1, h1").unwrap(),
+        hero_av: Selector::parse(".pl2-av img").unwrap(),
+        hero_meta_span: Selector::parse(".pl2-hero__meta span").unwrap(),
+        presence: Selector::parse(".pl2-presence").unwrap(),
+        games_tr: Selector::parse("table.pl2-tbl--games tbody tr").unwrap(),
+        td: Selector::parse("td").unwrap(),
+        lg_name: Selector::parse(".pl2-lg__n").unwrap(),
+        lg_img: Selector::parse(".pl2-lg__av img").unwrap(),
+        tele_card: Selector::parse("div.ar2-tele__c").unwrap(),
+        tele_val: Selector::parse(".ar2-tele__v, b, strong").unwrap(),
+        tele_child: Selector::parse("span, em, div, p, small").unwrap(),
+        cutoff_probe: Selector::parse(
+            ".ar2-tele div, .ar2-tele span, .ar2-tele p, .ar2-tele small, .ar2-tele em, \
+             .pl2-hero div, .pl2-hero span, .pl2-hero p, .pl2-hero small, .pl2-hero em, \
+             p, small, em",
+        )
+        .unwrap(),
+        sess_tr: Selector::parse("table.pl2-tbl--sess tbody tr").unwrap(),
+        legends_tr: Selector::parse("table.pl2-tbl--legends tbody tr").unwrap(),
+        party_tr: Selector::parse("table.pl2-tbl--party tbody tr").unwrap(),
+        table: Selector::parse("table").unwrap(),
+        th: Selector::parse("th").unwrap(),
+        tbody_tr: Selector::parse("tbody tr").unwrap(),
+        tr: Selector::parse("tr").unwrap(),
+        split_heading: Selector::parse("h2, h3, h4, .pl2-sec__h").unwrap(),
+    })
+}
+
+fn apexranked_platform_param(platform: Platform) -> Result<&'static str, AppError> {
     match platform {
-        Platform::Pc | Platform::Switch => "PC",
-        Platform::Ps4 => "PS4",
-        Platform::X1 => "X1",
+        Platform::Pc => Ok("PC"),
+        Platform::Ps4 => Ok("PS4"),
+        Platform::X1 => Ok("X1"),
+        Platform::Switch => Err(AppError::invalid_input(
+            "ApexRanked 暂不支持 Switch 平台榜单与实时大厅，请切换至 PC / PS4 / X1。",
+        )),
     }
 }
 
@@ -29,7 +112,7 @@ pub async fn fetch_leaderboard_page(
     page: u32,
 ) -> Result<LeaderboardPage, AppError> {
     let clamped_page = page.clamp(1, 15);
-    let plat = apexranked_platform_param(platform);
+    let plat = apexranked_platform_param(platform)?;
     let url = if clamped_page == 1 {
         format!("{APEXRANKED_ORIGIN}/?platform={plat}")
     } else {
@@ -41,6 +124,12 @@ pub async fn fetch_leaderboard_page(
         return Err(AppError::rate_limited(
             "猎杀榜来源限流，请稍后再试。",
             resp.retry_after_s,
+        ));
+    }
+    if resp.status == 401 || resp.status == 403 || is_verification_interstitial(&resp.body) {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "猎杀榜来源返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
         ));
     }
     if resp.status >= 400 {
@@ -60,30 +149,20 @@ pub fn parse_apexranked_leaderboard_html(
     source_url: &str,
     fetched_at_utc: &str,
 ) -> Result<LeaderboardPage, AppError> {
+    let sel = selectors();
     let doc = Html::parse_document(html);
-    let row_sel = Selector::parse("a.ar2-r").unwrap();
-    let rank_sel = Selector::parse(".ar2-r__n").unwrap();
-    let name_sel = Selector::parse(".ar2-r__nm b").unwrap();
-    let tier_sel = Selector::parse(".ar2-r__nm em").unwrap();
-    let av_sel = Selector::parse(".ar2-r__av img").unwrap();
-    let sub_sel = Selector::parse(".ar2-r__sub").unwrap();
-    let party_sel = Selector::parse(".ar2-party").unwrap();
-    let last_sel = Selector::parse(".ar2-last").unwrap();
-    let rp_sel = Selector::parse(".ar2-r__rp").unwrap();
-    let delta_sel = Selector::parse(".ar2-r__d").unwrap();
-    let status_sel = Selector::parse(".ar2-r__s em").unwrap();
 
     let mut entries = Vec::new();
-    for row in doc.select(&row_sel) {
+    for row in doc.select(&sel.row) {
         let Some(rank) = row
-            .select(&rank_sel)
+            .select(&sel.rank)
             .next()
             .and_then(|el| parse_u32_clean(&el.text().collect::<String>()))
         else {
             continue;
         };
         let Some(display_name) = row
-            .select(&name_sel)
+            .select(&sel.name)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .filter(|s| !s.is_empty())
@@ -97,19 +176,19 @@ pub fn parse_apexranked_leaderboard_html(
         }
 
         let tier = row
-            .select(&tier_sel)
+            .select(&sel.tier)
             .next()
             .map(|el| translate_tier(&el.text().collect::<String>()))
             .unwrap_or_else(|| "Apex 猎杀者".into());
 
         let avatar_url = row
-            .select(&av_sel)
+            .select(&sel.avatar)
             .next()
             .and_then(|el| el.value().attr("src"))
             .filter(|s| s.starts_with("https://"))
             .map(ToString::to_string);
 
-        let legend = row.select(&sub_sel).next().and_then(|sub| {
+        let legend = row.select(&sel.sub).next().and_then(|sub| {
             // First direct text node inside .ar2-r__sub is the legend name (e.g. "Seer")
             sub.children()
                 .filter_map(|c| c.value().as_text().map(|t| t.text.trim()))
@@ -118,29 +197,29 @@ pub fn parse_apexranked_leaderboard_html(
         });
 
         let party = row
-            .select(&party_sel)
+            .select(&sel.party)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .filter(|s| !s.is_empty());
 
         let last_match_delta = row
-            .select(&last_sel)
+            .select(&sel.last)
             .next()
             .and_then(|el| parse_signed_i32_inside(&el.text().collect::<String>()));
 
         let rp = row
-            .select(&rp_sel)
+            .select(&sel.rp)
             .next()
             .and_then(|el| parse_u32_clean(&el.text().collect::<String>()))
             .unwrap_or(0);
 
         let delta_24h = row
-            .select(&delta_sel)
+            .select(&sel.delta)
             .next()
             .and_then(|el| parse_signed_i32_inside(&el.text().collect::<String>()));
 
         let presence_raw = row
-            .select(&status_sel)
+            .select(&sel.status)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .unwrap_or_default();
@@ -196,19 +275,12 @@ pub async fn fetch_leaderboard_player_profile(
     platform: Platform,
     request_id: &str,
 ) -> Result<Snapshot, AppError> {
-    let cleaned = profile_slug.trim().trim_start_matches('/');
-    if cleaned.is_empty()
-        || cleaned.len() > 96
-        || cleaned.contains('/')
-        || cleaned.contains('\\')
-        || cleaned.contains('?')
-        || cleaned.contains('#')
-        || cleaned.contains("..")
-    {
-        return Err(AppError::invalid_input("猎杀榜玩家标识无效。"));
-    }
+    let _ = apexranked_platform_param(platform)?;
+    let cleaned = validate_apexranked_slug(profile_slug)
+        .map_err(|_| AppError::invalid_input("猎杀榜玩家标识无效。"))?;
+    let encoded = encode_path_segment(cleaned);
 
-    let url = format!("{APEXRANKED_ORIGIN}/{cleaned}");
+    let url = format!("{APEXRANKED_ORIGIN}/{encoded}");
     let resp = transport.get(&url).await?;
     if resp.status == 404 {
         return Err(AppError::not_found("未找到该猎杀榜玩家页面。"));
@@ -217,6 +289,12 @@ pub async fn fetch_leaderboard_player_profile(
         return Err(AppError::rate_limited(
             "请求过于频繁，请稍后再试。",
             resp.retry_after_s,
+        ));
+    }
+    if resp.status == 401 || resp.status == 403 || is_verification_interstitial(&resp.body) {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "猎杀榜玩家页返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
         ));
     }
     if resp.status >= 400 {
@@ -237,31 +315,29 @@ pub fn parse_apexranked_player_html(
     fetched_at_utc: &str,
     request_id: &str,
 ) -> Result<Snapshot, AppError> {
+    let sel = selectors();
     let doc = Html::parse_document(html);
-    let h1_sel = Selector::parse(".pl2-hero__id h1, h1").unwrap();
     let display_name = doc
-        .select(&h1_sel)
+        .select(&sel.hero_h1)
         .next()
         .map(|el| el.text().collect::<String>().trim().to_string())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::new(ErrorCode::SourceChanged, "未能从玩家页解析名称。"))?;
 
-    let av_sel = Selector::parse(".pl2-av img").unwrap();
     let avatar_url = doc
-        .select(&av_sel)
+        .select(&sel.hero_av)
         .next()
         .and_then(|el| el.value().attr("src"))
         .filter(|s| s.starts_with("https://"))
         .map(ToString::to_string);
 
-    let meta_sel = Selector::parse(".pl2-hero__meta span").unwrap();
     let mut tier_raw = String::new();
     let mut current_rp: Option<u32> = None;
     let mut ladder_pos: Option<u32> = None;
     let mut season: Option<u32> = None;
     let mut split: Option<u32> = None;
 
-    for sp in doc.select(&meta_sel) {
+    for sp in doc.select(&sel.hero_meta_span) {
         let txt = sp.text().collect::<String>().trim().to_string();
         if sp
             .value()
@@ -301,8 +377,7 @@ pub fn parse_apexranked_player_html(
         _ => None,
     };
 
-    let pres_sel = Selector::parse(".pl2-presence").unwrap();
-    let realtime = doc.select(&pres_sel).next().map(|el| {
+    let realtime = doc.select(&sel.presence).next().map(|el| {
         let txt = el.text().collect::<String>().trim().to_string();
         let low = txt.to_ascii_lowercase();
         let is_in_game = low.contains("match");
@@ -316,21 +391,16 @@ pub fn parse_apexranked_player_html(
     });
 
     // Parse live ranked match table (.pl2-tbl--games tbody tr)
-    let tr_sel = Selector::parse("table.pl2-tbl--games tbody tr").unwrap();
-    let td_sel = Selector::parse("td").unwrap();
-    let lg_name_sel = Selector::parse(".pl2-lg__n").unwrap();
-    let lg_img_sel = Selector::parse(".pl2-lg__av img").unwrap();
-
     let mut cards: Vec<RankedCard> = Vec::new();
-    for tr in doc.select(&tr_sel).take(25) {
-        let tds: Vec<ElementRef<'_>> = tr.select(&td_sel).collect();
+    for tr in doc.select(&sel.games_tr).take(25) {
+        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
         if tds.len() < 4 {
             continue;
         }
         let observed_label = Some(clean_cell_text(tds[0])).filter(|s| !s.is_empty());
-        let legend = extract_legend_cell_name(tds[1], &lg_name_sel);
+        let legend = extract_legend_cell_name(tds[1], &sel.lg_name);
         let legend_icon_url = tds[1]
-            .select(&lg_img_sel)
+            .select(&sel.lg_img)
             .next()
             .and_then(|el| el.value().attr("src"))
             .filter(|s| s.starts_with("https://"))
@@ -369,11 +439,11 @@ pub fn parse_apexranked_player_html(
         });
     }
 
-    let ranked_overview = parse_ranked_overview(&doc);
-    let grind_sessions = parse_grind_sessions(&doc, &td_sel);
-    let ranked_legends = parse_ranked_legends(&doc, &td_sel, &lg_name_sel);
-    let party_breakdown = parse_party_breakdown(&doc, &td_sel);
-    let split_finishes = parse_split_finishes(&doc, &td_sel);
+    let ranked_overview = parse_ranked_overview(&doc, sel);
+    let grind_sessions = parse_grind_sessions(&doc, sel);
+    let ranked_legends = parse_ranked_legends(&doc, sel);
+    let party_breakdown = parse_party_breakdown(&doc, sel);
+    let split_finishes = parse_split_finishes(&doc, sel);
 
     let current_legend = cards
         .first()
@@ -468,13 +538,19 @@ pub async fn fetch_live_lobbies(
     transport: &dyn HttpTransport,
     platform: Platform,
 ) -> Result<LiveLobbiesSnapshot, AppError> {
-    let plat = apexranked_platform_param(platform);
+    let plat = apexranked_platform_param(platform)?;
     let url = format!("{APEXRANKED_ORIGIN}/api/lobbies?platform={plat}");
     let resp = transport.get(&url).await?;
     if resp.status == 429 {
         return Err(AppError::rate_limited(
             "实时对局大厅接口限流，请稍后再试。",
             resp.retry_after_s,
+        ));
+    }
+    if resp.status == 401 || resp.status == 403 || is_verification_interstitial(&resp.body) {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "实时对局大厅返回安全验证或访问限制，请稍后重试。",
         ));
     }
     if resp.status >= 400 {
@@ -592,7 +668,7 @@ pub async fn search_apexranked_players(
     if trimmed.is_empty() {
         return Ok(Vec::new());
     }
-    let plat = apexranked_platform_param(platform);
+    let plat = apexranked_platform_param(platform)?;
     let mut url = Url::parse(&format!("{APEXRANKED_ORIGIN}/api/search"))
         .map_err(|_| AppError::invalid_input("搜索地址构造失败。"))?;
     url.query_pairs_mut()
@@ -604,6 +680,12 @@ pub async fn search_apexranked_players(
         return Err(AppError::rate_limited(
             "玩家联想搜索接口限流，请稍后再试。",
             resp.retry_after_s,
+        ));
+    }
+    if resp.status == 401 || resp.status == 403 || is_verification_interstitial(&resp.body) {
+        return Err(AppError::new(
+            ErrorCode::VerificationRequired,
+            "玩家搜索返回安全验证或访问限制，请稍后重试。",
         ));
     }
     if resp.status >= 400 {
@@ -726,21 +808,17 @@ pub fn find_live_squad_for_player(
     None
 }
 
-fn parse_ranked_overview(doc: &Html) -> Option<RankedOverview> {
-    let card_sel = Selector::parse("div.ar2-tele__c").unwrap();
-    let val_sel = Selector::parse(".ar2-tele__v, b, strong").unwrap();
-    let child_sel = Selector::parse("span, em, div, p, small").unwrap();
-
+fn parse_ranked_overview(doc: &Html, sel: &LeaderboardSelectors) -> Option<RankedOverview> {
     let mut games_7d: Option<u32> = None;
     let mut net_rp_7d: Option<i32> = None;
     let mut best_game: Option<i32> = None;
     let mut worst_game: Option<i32> = None;
     let mut pred_buffer_rp: Option<i32> = None;
 
-    for card in doc.select(&card_sel) {
+    for card in doc.select(&sel.tele_card) {
         let full_text = clean_cell_text(card);
         let low = full_text.to_ascii_lowercase();
-        let val_text = extract_tele_card_value(card, &val_sel, &child_sel, &full_text);
+        let val_text = extract_tele_card_value(card, &sel.tele_val, &sel.tele_child, &full_text);
 
         if low.contains("above the live cutoff")
             || low.contains("below the live cutoff")
@@ -766,12 +844,10 @@ fn parse_ranked_overview(doc: &Html) -> Option<RankedOverview> {
     }
 
     if pred_buffer_rp.is_none() {
-        let probe_sel = Selector::parse("div, span, p, small, em").unwrap();
-        for el in doc.select(&probe_sel) {
-            let txt = clean_cell_text(el);
-            if txt.len() > 140 {
+        for el in doc.select(&sel.cutoff_probe) {
+            let Some(txt) = bounded_cell_text(el, 140) else {
                 continue;
-            }
+            };
             let low = txt.to_ascii_lowercase();
             if low.contains("above the live cutoff")
                 || low.contains("below the live cutoff")
@@ -853,11 +929,10 @@ fn strip_non_value_tokens(raw: &str) -> String {
         .join(" ")
 }
 
-fn parse_grind_sessions(doc: &Html, td_sel: &Selector) -> Vec<GrindSession> {
-    let sess_sel = Selector::parse("table.pl2-tbl--sess tbody tr").unwrap();
+fn parse_grind_sessions(doc: &Html, sel: &LeaderboardSelectors) -> Vec<GrindSession> {
     let mut out = Vec::new();
-    for tr in doc.select(&sess_sel) {
-        let tds: Vec<ElementRef<'_>> = tr.select(td_sel).collect();
+    for tr in doc.select(&sel.sess_tr) {
+        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
         if tds.len() < 8 {
             continue;
         }
@@ -887,19 +962,14 @@ fn parse_grind_sessions(doc: &Html, td_sel: &Selector) -> Vec<GrindSession> {
     out
 }
 
-fn parse_ranked_legends(
-    doc: &Html,
-    td_sel: &Selector,
-    lg_name_sel: &Selector,
-) -> Vec<RankedLegendStat> {
-    let leg_sel = Selector::parse("table.pl2-tbl--legends tbody tr").unwrap();
+fn parse_ranked_legends(doc: &Html, sel: &LeaderboardSelectors) -> Vec<RankedLegendStat> {
     let mut out = Vec::new();
-    for tr in doc.select(&leg_sel) {
-        let tds: Vec<ElementRef<'_>> = tr.select(td_sel).collect();
+    for tr in doc.select(&sel.legends_tr) {
+        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
         if tds.len() < 5 {
             continue;
         }
-        let Some(legend) = extract_legend_cell_name(tds[0], lg_name_sel) else {
+        let Some(legend) = extract_legend_cell_name(tds[0], &sel.lg_name) else {
             continue;
         };
         let games = parse_u32_clean(&clean_cell_text(tds[1])).unwrap_or(0);
@@ -917,11 +987,10 @@ fn parse_ranked_legends(
     out
 }
 
-fn parse_party_breakdown(doc: &Html, td_sel: &Selector) -> Vec<PartyStat> {
-    let party_sel = Selector::parse("table.pl2-tbl--party tbody tr").unwrap();
+fn parse_party_breakdown(doc: &Html, sel: &LeaderboardSelectors) -> Vec<PartyStat> {
     let mut out = Vec::new();
-    for tr in doc.select(&party_sel) {
-        let tds: Vec<ElementRef<'_>> = tr.select(td_sel).collect();
+    for tr in doc.select(&sel.party_tr) {
+        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
         if tds.len() < 5 {
             continue;
         }
@@ -965,15 +1034,9 @@ fn clean_share_percent(raw: &str) -> String {
         .to_string()
 }
 
-fn parse_split_finishes(doc: &Html, td_sel: &Selector) -> Vec<SplitFinish> {
-    let table_sel = Selector::parse("table").unwrap();
-    let th_sel = Selector::parse("th").unwrap();
-    let tbody_tr_sel = Selector::parse("tbody tr").unwrap();
-    let tr_sel = Selector::parse("tr").unwrap();
-    let heading_sel = Selector::parse("h2, h3, h4, .pl2-sec__h").unwrap();
-
+fn parse_split_finishes(doc: &Html, sel: &LeaderboardSelectors) -> Vec<SplitFinish> {
     let mut out = Vec::new();
-    for table in doc.select(&table_sel) {
+    for table in doc.select(&sel.table) {
         let cls = table.value().attr("class").unwrap_or_default();
         if cls.contains("pl2-tbl--games")
             || cls.contains("pl2-tbl--sess")
@@ -984,7 +1047,7 @@ fn parse_split_finishes(doc: &Html, td_sel: &Selector) -> Vec<SplitFinish> {
         }
 
         let first_th_is_split = table
-            .select(&th_sel)
+            .select(&sel.th)
             .next()
             .map(|th| {
                 clean_cell_text(th)
@@ -997,7 +1060,7 @@ fn parse_split_finishes(doc: &Html, td_sel: &Selector) -> Vec<SplitFinish> {
             .parent()
             .and_then(ElementRef::wrap)
             .map(|parent| {
-                parent.select(&heading_sel).any(|h| {
+                parent.select(&sel.split_heading).any(|h| {
                     clean_cell_text(h)
                         .to_ascii_lowercase()
                         .contains("split finish")
@@ -1010,16 +1073,16 @@ fn parse_split_finishes(doc: &Html, td_sel: &Selector) -> Vec<SplitFinish> {
         }
 
         let rows: Vec<ElementRef<'_>> = {
-            let body_rows: Vec<ElementRef<'_>> = table.select(&tbody_tr_sel).collect();
+            let body_rows: Vec<ElementRef<'_>> = table.select(&sel.tbody_tr).collect();
             if body_rows.is_empty() {
-                table.select(&tr_sel).collect()
+                table.select(&sel.tr).collect()
             } else {
                 body_rows
             }
         };
 
         for tr in rows {
-            let tds: Vec<ElementRef<'_>> = tr.select(td_sel).collect();
+            let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
             if tds.len() < 4 {
                 continue;
             }
@@ -1045,11 +1108,36 @@ fn parse_split_finishes(doc: &Html, td_sel: &Selector) -> Vec<SplitFinish> {
 }
 
 fn clean_cell_text(el: ElementRef<'_>) -> String {
-    el.text()
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for word in el.text().flat_map(str::split_whitespace) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
+
+fn bounded_cell_text(el: ElementRef<'_>, max_bytes: usize) -> Option<String> {
+    let mut total = 0usize;
+    for chunk in el.text() {
+        total = total.saturating_add(chunk.len());
+        if total > max_bytes.saturating_mul(2) {
+            return None;
+        }
+    }
+    let mut out = String::with_capacity(total.min(max_bytes));
+    for word in el.text().flat_map(str::split_whitespace) {
+        let extra = usize::from(!out.is_empty()) + word.len();
+        if out.len() + extra > max_bytes {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    Some(out)
 }
 
 fn extract_legend_cell_name(td: ElementRef<'_>, lg_name_sel: &Selector) -> Option<String> {
@@ -1120,17 +1208,33 @@ fn translate_tier(raw: &str) -> String {
     }
 }
 
+fn replace_ascii_case_insensitive(text: &str, needle_lower: &str, replacement: &str) -> String {
+    let lower = text.to_ascii_lowercase();
+    if let Some(idx) = lower.find(needle_lower) {
+        let end = idx + needle_lower.len();
+        if text.is_char_boundary(idx) && text.is_char_boundary(end) {
+            let mut out =
+                String::with_capacity(text.len() - needle_lower.len() + replacement.len());
+            out.push_str(&text[..idx]);
+            out.push_str(replacement);
+            out.push_str(&text[end..]);
+            return out;
+        }
+    }
+    text.to_string()
+}
+
 fn translate_presence_zh(raw: &str) -> String {
     let t = raw.trim();
     let low = t.to_ascii_lowercase();
     if low.is_empty() || low.contains("no recent") || low.contains("offline") {
         "离线 / 无近期活动".into()
     } else if low.contains("in ranked match") {
-        t.replace("In ranked match", "排位游戏中")
+        replace_ascii_case_insensitive(t, "in ranked match", "排位游戏中")
     } else if low.contains("in match") {
-        t.replace("In match", "游戏中")
+        replace_ascii_case_insensitive(t, "in match", "游戏中")
     } else if low.contains("in lobby") {
-        t.replace("In lobby", "大厅中")
+        replace_ascii_case_insensitive(t, "in lobby", "大厅中")
     } else {
         t.to_string()
     }
@@ -1146,20 +1250,23 @@ fn parse_u32_clean(raw: &str) -> Option<u32> {
 }
 
 fn parse_signed_i32_inside(raw: &str) -> Option<i32> {
-    let mut sign = 1i32;
+    let mut sign: i32 = 1;
     let mut digits = String::new();
-    let mut started = false;
+    let mut has_sign = false;
     for c in raw.chars() {
-        if !started {
+        if digits.is_empty() {
             if c == '+' {
                 sign = 1;
-                started = true;
+                has_sign = true;
             } else if c == '-' || c == '−' {
                 sign = -1;
-                started = true;
+                has_sign = true;
             } else if c.is_ascii_digit() {
-                started = true;
                 digits.push(c);
+            } else if has_sign {
+                // Preceding sign not followed by digits (e.g., "Pre-season +50")
+                sign = 1;
+                has_sign = false;
             }
         } else if c.is_ascii_digit() {
             digits.push(c);
@@ -1170,9 +1277,13 @@ fn parse_signed_i32_inside(raw: &str) -> Option<i32> {
         }
     }
     if digits.is_empty() {
-        None
+        return None;
+    }
+    let v = digits.parse::<i32>().ok()?;
+    if sign < 0 {
+        v.checked_neg()
     } else {
-        digits.parse::<i32>().ok().map(|v| v * sign)
+        Some(v)
     }
 }
 
@@ -1471,5 +1582,22 @@ mod tests {
             items[0].profile_slug.as_deref(),
             Some("twitch-tv-rreaa~pc-b01d")
         );
+    }
+
+    #[test]
+    fn parse_signed_i32_inside_handles_preceding_hyphens_and_presence_case_insensitive() {
+        assert_eq!(parse_signed_i32_inside("Pre-season +50"), Some(50));
+        assert_eq!(parse_signed_i32_inside("Pre-season -85"), Some(-85));
+        assert_eq!(parse_signed_i32_inside("Pre-season 1,200"), Some(1200));
+        assert_eq!(parse_signed_i32_inside("non-numeric-text"), None);
+        assert_eq!(parse_signed_i32_inside("Last match +249"), Some(249));
+        assert_eq!(parse_signed_i32_inside("-2147483648"), None);
+
+        assert_eq!(translate_presence_zh("IN RANKED MATCH 9m"), "排位游戏中 9m");
+        assert_eq!(translate_presence_zh("in match 13m"), "游戏中 13m");
+        assert_eq!(translate_presence_zh("IN LOBBY"), "大厅中");
+
+        let sw_err = apexranked_platform_param(Platform::Switch).unwrap_err();
+        assert_eq!(sw_err.code, ErrorCode::InvalidInput);
     }
 }

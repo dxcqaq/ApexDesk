@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import {
@@ -43,8 +43,17 @@ export function ImportModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const previewSeqRef = useRef(0);
+  const isOpenRef = useRef(open);
+  isOpenRef.current = open;
+
   useEffect(() => {
-    if (!open) return;
+    isOpenRef.current = open;
+    previewSeqRef.current += 1;
+    if (!open) {
+      setBusy(false);
+      return;
+    }
     setDisplayName(initialDisplayName);
     setProfileKey(initialProfileKey);
     setRank(initialRank);
@@ -52,7 +61,15 @@ export function ImportModal({
     setRawText('');
     setPreview(null);
     setErrorMsg(null);
+    setBusy(false);
   }, [open, initialDisplayName, initialProfileKey, initialRank, initialCurrentRp]);
+
+  useEffect(() => {
+    return () => {
+      isOpenRef.current = false;
+      previewSeqRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -65,12 +82,26 @@ export function ImportModal({
 
   if (!open) return null;
 
-  const parseOptionalRp = (): number | null => {
+  const parseValidatedProfileKey = (): { value: string | null; error: string | null } => {
+    const trimmed = profileKey.trim();
+    if (!trimmed) return { value: null, error: null };
+    if (!/^\d{1,32}$/.test(trimmed)) {
+      return { value: null, error: 'ALS 数字档案号仅支持 1–32 位纯数字。' };
+    }
+    return { value: trimmed, error: null };
+  };
+
+  const parseValidatedRp = (): { value: number | null; error: string | null } => {
     const cleaned = currentRpText.trim().replace(/,/g, '');
-    if (!cleaned) return null;
-    if (!/^\d+$/.test(cleaned)) return null;
+    if (!cleaned) return { value: null, error: null };
+    if (!/^\d+$/.test(cleaned)) {
+      return { value: null, error: '当前 RP 仅支持非负整数（如 12264 或 12,264）。' };
+    }
     const n = Number(cleaned);
-    return Number.isSafeInteger(n) ? n : null;
+    if (!Number.isSafeInteger(n)) {
+      return { value: null, error: '当前 RP 数值超出有效范围。' };
+    }
+    return { value: n, error: null };
   };
 
   async function handlePreview() {
@@ -79,23 +110,39 @@ export function ImportModal({
       setErrorMsg(`粘贴内容超过 ${MAX_IMPORT_CHARS.toLocaleString()} 字符上限，请精简后再试。`);
       return;
     }
+    const pkCheck = parseValidatedProfileKey();
+    if (pkCheck.error) {
+      setErrorMsg(pkCheck.error);
+      return;
+    }
+    const rpCheck = parseValidatedRp();
+    if (rpCheck.error) {
+      setErrorMsg(rpCheck.error);
+      return;
+    }
+
+    const seq = ++previewSeqRef.current;
     setBusy(true);
     try {
       const res = await api.previewImport({
         raw_text: rawText,
         platform: 'PC',
         display_name: displayName.trim() || null,
-        profile_key: profileKey.trim() || null,
+        profile_key: pkCheck.value,
         rank: rank.trim() || null,
-        current_rp: parseOptionalRp(),
+        current_rp: rpCheck.value,
       });
+      if (previewSeqRef.current !== seq || !isOpenRef.current) return;
       setPreview(res);
     } catch (e) {
+      if (previewSeqRef.current !== seq || !isOpenRef.current) return;
       const err = e as AppError;
       setPreview(null);
       setErrorMsg(err.message || '解析预览失败。');
     } finally {
-      setBusy(false);
+      if (previewSeqRef.current === seq && isOpenRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -105,26 +152,42 @@ export function ImportModal({
       setErrorMsg('请先填写玩家昵称，再确认保存手动导入记录。');
       return;
     }
+    const pkCheck = parseValidatedProfileKey();
+    if (pkCheck.error) {
+      setErrorMsg(pkCheck.error);
+      return;
+    }
+    const rpCheck = parseValidatedRp();
+    if (rpCheck.error) {
+      setErrorMsg(rpCheck.error);
+      return;
+    }
+
+    const seq = ++previewSeqRef.current;
     setBusy(true);
     try {
       const snap = await api.confirmImport({
         display_name: displayName.trim(),
-        profile_key: profileKey.trim() || null,
+        profile_key: pkCheck.value,
         verified_uid: null,
         platform: 'PC',
         rank: rank.trim() || null,
-        current_rp: parseOptionalRp(),
-        season: 31,
-        split: 2,
+        current_rp: rpCheck.value,
+        season: null,
+        split: null,
         raw_text: rawText,
       });
+      if (previewSeqRef.current !== seq || !isOpenRef.current) return;
       onImported(snap);
       onClose();
     } catch (e) {
+      if (previewSeqRef.current !== seq || !isOpenRef.current) return;
       const err = e as AppError;
       setErrorMsg(err.message || '保存导入记录失败。');
     } finally {
-      setBusy(false);
+      if (previewSeqRef.current === seq && isOpenRef.current) {
+        setBusy(false);
+      }
     }
   }
 
@@ -155,7 +218,7 @@ export function ImportModal({
               className="text-input"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              placeholder="例如 Drpepper-oishii"
+              placeholder="例如 ApexPlayer"
             />
           </label>
           <label className="form-field">
@@ -164,7 +227,7 @@ export function ImportModal({
               className="text-input mono"
               value={profileKey}
               onChange={(e) => setProfileKey(e.target.value)}
-              placeholder="例如 1007501678102"
+              placeholder="例如 1000000000000"
             />
           </label>
           <label className="form-field">
@@ -196,8 +259,10 @@ export function ImportModal({
             className="textarea-input mono"
             value={rawText}
             onChange={(e) => {
+              previewSeqRef.current += 1;
               setRawText(e.target.value);
               setPreview(null);
+              setBusy(false);
             }}
             placeholder={'Bangalore\nLasted 20m 48s\nBR▲349\n12,264 RP\nKills\n3\nDamage\n1,481'}
           />

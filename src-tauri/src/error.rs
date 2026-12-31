@@ -81,10 +81,17 @@ pub fn sanitize_error_message(raw: &str) -> String {
     let cleaned = raw.replace(['\r', '\n'], " ").trim().to_string();
 
     let lower = cleaned.to_lowercase();
-    let has_long_hex_token = cleaned
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|tok| tok.len() >= 24 && tok.chars().all(|c| c.is_ascii_hexdigit()));
-    let has_sensitive_marker = has_long_hex_token
+    let has_sensitive_token = cleaned
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        .any(|tok| {
+            let is_hex_24 = tok.len() >= 24 && tok.chars().all(|c| c.is_ascii_hexdigit());
+            let is_mixed_token_32 = tok.len() >= 32
+                && tok.chars().any(|c| c.is_ascii_alphabetic())
+                && tok.chars().any(|c| c.is_ascii_digit());
+            is_hex_24 || is_mixed_token_32
+        });
+    let has_sensitive_marker = has_sensitive_token
+        || contains_windows_drive_path(&cleaned)
         || lower.contains("cookie:")
         || lower.contains("set-cookie")
         || lower.contains("authorization:")
@@ -92,8 +99,6 @@ pub fn sanitize_error_message(raw: &str) -> String {
         || lower.contains("bearer ")
         || lower.contains("<html")
         || lower.contains("<!doctype")
-        || lower.contains("c:\\users\\")
-        || lower.contains("d:\\")
         || lower.contains("/users/")
         || lower.contains("/home/");
 
@@ -110,6 +115,24 @@ pub fn sanitize_error_message(raw: &str) -> String {
     }
 }
 
+fn contains_windows_drive_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 3 {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,6 +143,10 @@ mod tests {
         assert!(!msg.contains("alice"));
         assert!(!msg.contains("C:\\Users"));
 
+        let drive_e = sanitize_error_message("cannot open E:\\Private\\als-api.key");
+        assert!(!drive_e.contains("Private"));
+        assert!(!drive_e.contains("E:\\"));
+
         let cookie_msg = sanitize_error_message("Cookie: session=secret123");
         assert!(!cookie_msg.contains("secret123"));
 
@@ -129,5 +156,13 @@ mod tests {
         let key_msg =
             sanitize_error_message("Request failed with key abcdef0123456789abcdef0123456789");
         assert!(!key_msg.contains("abcdef0123456789"));
+
+        let mixed_token_msg = sanitize_error_message(
+            "Upstream rejected token apex_test_tok_Zx9Yq8Wp7Vo6Un5Tm4Sl3Rk2",
+        );
+        assert!(!mixed_token_msg.contains("apex_test_tok_"));
+
+        let benign_url = sanitize_error_message("无法连接 https://apexranked.com 请稍后重试");
+        assert!(benign_url.contains("https://apexranked.com"));
     }
 }

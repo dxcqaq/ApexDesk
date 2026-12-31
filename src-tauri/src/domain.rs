@@ -30,6 +30,58 @@ pub fn encode_path_segment(value: &str) -> String {
     utf8_percent_encode(value, PATH_SEGMENT_ENCODE_SET).to_string()
 }
 
+pub fn validate_apexranked_slug(raw: &str) -> Result<&str, AppError> {
+    let cleaned = raw.trim().trim_start_matches('/');
+    if cleaned.is_empty()
+        || cleaned.len() > 96
+        || cleaned.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '\\' | '?' | '#' | '"' | '&' | '%')
+        })
+        || cleaned.contains("..")
+    {
+        return Err(AppError::invalid_input("猎杀榜玩家路径非法。"));
+    }
+    Ok(cleaned)
+}
+
+pub fn format_rank_zh(rank_name: &str, div: i32, ladder_pos: i32) -> Option<String> {
+    let trimmed = rank_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let roman = match div {
+        1 => "I",
+        2 => "II",
+        3 => "III",
+        4 => "IV",
+        _ => "",
+    };
+    let zh = match trimmed.to_ascii_lowercase().as_str() {
+        "rookie" => "菜鸟",
+        "bronze" => "青铜",
+        "silver" => "白银",
+        "gold" => "黄金",
+        "platinum" => "白金",
+        "diamond" => "钻石",
+        "master" => return Some("大师".into()),
+        "apex predator" => {
+            if ladder_pos > 0 {
+                return Some(format!("Apex 猎杀者 #{ladder_pos}"));
+            }
+            return Some("Apex 猎杀者".into());
+        }
+        "unranked" | "no game this split" => return Some("未定级".into()),
+        _ => return Some(trimmed.to_string()),
+    };
+    if roman.is_empty() {
+        Some(zh.to_string())
+    } else {
+        Some(format!("{zh} {roman}"))
+    }
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum Platform {
     #[serde(rename = "PC")]
@@ -125,6 +177,18 @@ impl SourceId {
             Self::ApexRanked => "apex_ranked",
             Self::SampleFixture => "sample_fixture",
             Self::ManualImport => "manual_import",
+        }
+    }
+
+    pub fn from_db_str(s: &str) -> Option<Self> {
+        match s {
+            "apex_legends_status" => Some(Self::ApexLegendsStatus),
+            "veryapex" => Some(Self::VeryApex),
+            "tracker" => Some(Self::Tracker),
+            "apex_ranked" => Some(Self::ApexRanked),
+            "sample_fixture" => Some(Self::SampleFixture),
+            "manual_import" => Some(Self::ManualImport),
+            _ => None,
         }
     }
 
@@ -1078,20 +1142,11 @@ impl OpenSourceRequest {
                 let raw = self
                     .identifier
                     .as_deref()
-                    .map(str::trim)
-                    .map(|s| s.trim_start_matches('/'))
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().trim_start_matches('/').is_empty())
                     .ok_or_else(|| AppError::invalid_input("缺少猎杀榜玩家路径。"))?;
-                if raw.len() > 96
-                    || raw.contains('/')
-                    || raw.contains('\\')
-                    || raw.contains('?')
-                    || raw.contains('#')
-                    || raw.contains("..")
-                {
-                    return Err(AppError::invalid_input("猎杀榜玩家路径非法。"));
-                }
-                Ok(format!("https://apexranked.com/{raw}"))
+                let slug = validate_apexranked_slug(raw)?;
+                let encoded = encode_path_segment(slug);
+                Ok(format!("https://apexranked.com/{encoded}"))
             }
             OpenSourceTarget::AlsApiPortal => Ok("https://portal.apexlegendsapi.com/".to_string()),
         }
@@ -1193,5 +1248,54 @@ mod tests {
             "\"recent5\""
         );
         assert_eq!(serde_json::to_string(&Platform::Pc).unwrap(), "\"PC\"");
+    }
+
+    #[test]
+    fn sanitizes_apexranked_slug_and_parses_all_source_ids() {
+        let ok = OpenSourceRequest {
+            target: OpenSourceTarget::ApexRankedPlayer,
+            platform: Platform::Pc,
+            identifier: Some("/PredAce~pc-1111".into()),
+        };
+        assert_eq!(
+            ok.build_allowed_url().unwrap(),
+            "https://apexranked.com/PredAce~pc-1111"
+        );
+
+        for bad in [
+            "bad slug",
+            "bad\tslug",
+            "bad\x07slug",
+            "bad\"slug",
+            "bad&slug",
+            "bad%20slug",
+            "a/b",
+            "a..b",
+        ] {
+            let req = OpenSourceRequest {
+                target: OpenSourceTarget::ApexRankedPlayer,
+                platform: Platform::Pc,
+                identifier: Some(bad.into()),
+            };
+            assert!(req.build_allowed_url().is_err(), "expected err for {bad:?}");
+        }
+
+        for src in [
+            SourceId::ApexLegendsStatus,
+            SourceId::VeryApex,
+            SourceId::Tracker,
+            SourceId::ApexRanked,
+            SourceId::SampleFixture,
+            SourceId::ManualImport,
+        ] {
+            assert_eq!(SourceId::from_db_str(src.as_str()), Some(src));
+        }
+        assert_eq!(SourceId::from_db_str("unknown"), None);
+
+        assert_eq!(
+            format_rank_zh("Apex Predator", 1, 12).as_deref(),
+            Some("Apex 猎杀者 #12")
+        );
+        assert_eq!(format_rank_zh("Diamond", 4, -1).as_deref(), Some("钻石 IV"));
     }
 }

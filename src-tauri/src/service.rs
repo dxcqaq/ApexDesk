@@ -1,17 +1,17 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
-use tokio::sync::{broadcast, Mutex};
+use tokio::sync::broadcast;
 
 use crate::domain::{
     AppSettings, CachedSnapshotSummary, ClearResult, ClearScope, DataMode, DataNamespace, History,
     ImportConfirmRequest, ImportPreviewRequest, ImportPreviewResult, LeaderboardPage,
     LiveLobbiesSnapshot, LookupKind, LookupRequest, MapRotationSnapshot, Platform, PlayerCandidate,
     PredatorCapSnapshot, ProviderHealth, ProviderHealthState, RecentQueryEntry, RotationMode,
-    SampleCatalog, SearchSuggestion, ServerStatusSnapshot, ShareReport, ShareReportRequest,
-    Snapshot, SourceId, SquadStatus, MAX_QUERY_CHARS,
+    SearchSuggestion, ServerStatusSnapshot, ShareReport, ShareReportRequest, Snapshot, SourceId,
+    SquadStatus, MAX_QUERY_CHARS,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::key_store::{ApiKeyStatus, ApiKeyStore};
@@ -26,14 +26,47 @@ use crate::providers::leaderboard::{
     fetch_leaderboard_page, fetch_leaderboard_player_profile, fetch_live_lobbies,
     find_live_squad_for_player, search_apexranked_players,
 };
-use crate::providers::maps::fetch_map_rotation;
+use crate::providers::maps::{fetch_all_rotations_html, fetch_map_rotation};
 use crate::providers::{HttpTransport, SafeHttpClient, CACHE_TTL_SECS};
 use crate::store::Store;
 
 type InFlightResult = Result<Snapshot, AppError>;
 
+const MAX_LIVE_CACHE_ENTRIES: usize = 64;
+const LEADERBOARD_CACHE_TTL_SECS: u64 = 120;
 const LOBBIES_CACHE_TTL_SECS: u64 = 45;
 const SERVERS_CACHE_TTL_SECS: u64 = 120;
+
+fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct InFlightGuard<'a> {
+    in_flight: &'a StdMutex<HashMap<String, broadcast::Sender<InFlightResult>>>,
+    key: String,
+    tx: Option<broadcast::Sender<InFlightResult>>,
+}
+
+impl<'a> InFlightGuard<'a> {
+    fn complete(mut self, result: &InFlightResult) {
+        if let Some(tx) = self.tx.take() {
+            {
+                let mut map = lock_unpoisoned(self.in_flight);
+                map.remove(&self.key);
+            }
+            let _ = tx.send(result.clone());
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.tx.take().is_some() {
+            let mut map = lock_unpoisoned(self.in_flight);
+            map.remove(&self.key);
+        }
+    }
+}
 
 pub struct ApexDeskService {
     pub store: Arc<Store>,
@@ -41,14 +74,14 @@ pub struct ApexDeskService {
     pub fixture: Arc<FixtureProvider>,
     pub transport: Arc<dyn HttpTransport>,
     pub safe_http: Option<Arc<SafeHttpClient>>,
-    live_cache: Mutex<HashMap<String, (Instant, Snapshot)>>,
-    rotation_cache: Mutex<HashMap<RotationMode, (Instant, MapRotationSnapshot)>>,
-    all_rotations_cache: Mutex<Option<(Instant, Vec<MapRotationSnapshot>)>>,
-    predator_cache: Mutex<Option<(Instant, PredatorCapSnapshot)>>,
-    leaderboard_cache: Mutex<HashMap<(Platform, u32), (Instant, LeaderboardPage)>>,
-    lobbies_cache: Mutex<HashMap<Platform, (Instant, LiveLobbiesSnapshot)>>,
-    servers_cache: Mutex<Option<(Instant, ServerStatusSnapshot)>>,
-    in_flight: Mutex<HashMap<String, broadcast::Sender<InFlightResult>>>,
+    live_cache: StdMutex<HashMap<String, (Instant, Snapshot)>>,
+    rotation_cache: StdMutex<HashMap<RotationMode, (Instant, MapRotationSnapshot)>>,
+    all_rotations_cache: StdMutex<Option<(Instant, Vec<MapRotationSnapshot>)>>,
+    predator_cache: StdMutex<Option<(Instant, PredatorCapSnapshot)>>,
+    leaderboard_cache: StdMutex<HashMap<(Platform, u32), (Instant, LeaderboardPage)>>,
+    lobbies_cache: StdMutex<HashMap<Platform, (Instant, LiveLobbiesSnapshot)>>,
+    servers_cache: StdMutex<Option<(Instant, ServerStatusSnapshot)>>,
+    in_flight: StdMutex<HashMap<String, broadcast::Sender<InFlightResult>>>,
 }
 
 impl ApexDeskService {
@@ -62,14 +95,14 @@ impl ApexDeskService {
             fixture: Arc::new(fixture),
             transport,
             safe_http: Some(safe),
-            live_cache: Mutex::new(HashMap::new()),
-            rotation_cache: Mutex::new(HashMap::new()),
-            all_rotations_cache: Mutex::new(None),
-            predator_cache: Mutex::new(None),
-            leaderboard_cache: Mutex::new(HashMap::new()),
-            lobbies_cache: Mutex::new(HashMap::new()),
-            servers_cache: Mutex::new(None),
-            in_flight: Mutex::new(HashMap::new()),
+            live_cache: StdMutex::new(HashMap::new()),
+            rotation_cache: StdMutex::new(HashMap::new()),
+            all_rotations_cache: StdMutex::new(None),
+            predator_cache: StdMutex::new(None),
+            leaderboard_cache: StdMutex::new(HashMap::new()),
+            lobbies_cache: StdMutex::new(HashMap::new()),
+            servers_cache: StdMutex::new(None),
+            in_flight: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -84,19 +117,42 @@ impl ApexDeskService {
             fixture: Arc::new(fixture),
             transport,
             safe_http: None,
-            live_cache: Mutex::new(HashMap::new()),
-            rotation_cache: Mutex::new(HashMap::new()),
-            all_rotations_cache: Mutex::new(None),
-            predator_cache: Mutex::new(None),
-            leaderboard_cache: Mutex::new(HashMap::new()),
-            lobbies_cache: Mutex::new(HashMap::new()),
-            servers_cache: Mutex::new(None),
-            in_flight: Mutex::new(HashMap::new()),
+            live_cache: StdMutex::new(HashMap::new()),
+            rotation_cache: StdMutex::new(HashMap::new()),
+            all_rotations_cache: StdMutex::new(None),
+            predator_cache: StdMutex::new(None),
+            leaderboard_cache: StdMutex::new(HashMap::new()),
+            lobbies_cache: StdMutex::new(HashMap::new()),
+            servers_cache: StdMutex::new(None),
+            in_flight: StdMutex::new(HashMap::new()),
         })
     }
 
-    pub fn list_sample_profiles(&self) -> SampleCatalog {
-        self.fixture.catalog()
+    fn clear_key_dependent_caches(&self) {
+        lock_unpoisoned(&self.live_cache).clear();
+        lock_unpoisoned(&self.rotation_cache).clear();
+        lock_unpoisoned(&self.all_rotations_cache).take();
+        lock_unpoisoned(&self.predator_cache).take();
+        lock_unpoisoned(&self.leaderboard_cache).clear();
+        lock_unpoisoned(&self.servers_cache).take();
+    }
+
+    fn insert_live_cache(&self, key: String, snap: Snapshot) {
+        let mut guard = lock_unpoisoned(&self.live_cache);
+        let ttl = Duration::from_secs(CACHE_TTL_SECS);
+        guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+        while guard.len() >= MAX_LIVE_CACHE_ENTRIES && !guard.contains_key(&key) {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(key, (Instant::now(), snap));
     }
 
     pub fn get_api_key_status(&self) -> ApiKeyStatus {
@@ -104,20 +160,20 @@ impl ApexDeskService {
     }
 
     pub async fn save_api_key(&self, raw_key: String) -> Result<ApiKeyStatus, AppError> {
-        let status = self.key_store.save_key(&raw_key)?;
-        self.live_cache.lock().await.clear();
-        self.all_rotations_cache.lock().await.take();
-        self.predator_cache.lock().await.take();
-        self.servers_cache.lock().await.take();
+        let key_store = self.key_store.clone();
+        let status = tokio::task::spawn_blocking(move || key_store.save_key(&raw_key))
+            .await
+            .map_err(|_| AppError::new(ErrorCode::StorageError, "保存本机 API Key 任务异常。"))??;
+        self.clear_key_dependent_caches();
         Ok(status)
     }
 
     pub async fn clear_api_key(&self) -> Result<ApiKeyStatus, AppError> {
-        let status = self.key_store.clear_key()?;
-        self.live_cache.lock().await.clear();
-        self.all_rotations_cache.lock().await.take();
-        self.predator_cache.lock().await.take();
-        self.servers_cache.lock().await.take();
+        let key_store = self.key_store.clone();
+        let status = tokio::task::spawn_blocking(move || key_store.clear_key())
+            .await
+            .map_err(|_| AppError::new(ErrorCode::StorageError, "清除本机 API Key 任务异常。"))??;
+        self.clear_key_dependent_caches();
         Ok(status)
     }
 
@@ -137,24 +193,36 @@ impl ApexDeskService {
         );
 
         if !req.refresh {
-            let cache_guard = self.live_cache.lock().await;
-            if let Some((stored_at, cached)) = cache_guard.get(&dedup_key) {
-                if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                    let mut hit = cached.clone();
-                    hit.request_id = req.request_id.clone();
-                    return Ok(hit);
-                }
+            let hit_opt = {
+                let cache_guard = lock_unpoisoned(&self.live_cache);
+                cache_guard.get(&dedup_key).and_then(|(stored_at, cached)| {
+                    if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+                        let mut hit = cached.clone();
+                        hit.request_id = req.request_id.clone();
+                        Some(hit)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(hit) = hit_opt {
+                return Ok(hit);
             }
         }
 
-        let (rx_opt, tx_owned) = {
-            let mut map = self.in_flight.lock().await;
+        let (rx_opt, guard_opt) = {
+            let mut map = lock_unpoisoned(&self.in_flight);
             if let Some(existing_tx) = map.get(&dedup_key) {
                 (Some(existing_tx.subscribe()), None)
             } else {
                 let (tx, _) = broadcast::channel(8);
                 map.insert(dedup_key.clone(), tx.clone());
-                (None, Some(tx))
+                let guard = InFlightGuard {
+                    in_flight: &self.in_flight,
+                    key: dedup_key.clone(),
+                    tx: Some(tx),
+                };
+                (None, Some(guard))
             }
         };
 
@@ -174,12 +242,8 @@ impl ApexDeskService {
 
         let result = self.execute_live_lookup(&req, &dedup_key).await;
 
-        {
-            let mut map = self.in_flight.lock().await;
-            map.remove(&dedup_key);
-        }
-        if let Some(tx) = tx_owned {
-            let _ = tx.send(result.clone());
+        if let Some(guard) = guard_opt {
+            guard.complete(&result);
         }
 
         result
@@ -190,10 +254,12 @@ impl ApexDeskService {
         req: &LookupRequest,
         dedup_key: &str,
     ) -> Result<Snapshot, AppError> {
-        let cached_fallback = self.find_live_cached_fallback(req).await;
+        let has_api_key = self.key_store.get_key();
 
-        if req.kind == LookupKind::EaName && self.key_store.get_key().is_none() {
-            let matching_cached = self.find_ambiguous_candidates_by_name(&req.query).await;
+        if req.kind == LookupKind::EaName && has_api_key.is_none() {
+            let matching_cached = self
+                .find_ambiguous_candidates_by_name(&req.query, req.platform)
+                .await;
             if matching_cached.len() > 1 {
                 return Err(AppError::ambiguous(
                     format!(
@@ -207,7 +273,6 @@ impl ApexDeskService {
 
         // Prefer official ALS API (/bridge) whenever local API Key is configured;
         // fallback cleanly to ALS static HTML SSR for numeric UID lookups without key.
-        let has_api_key = self.key_store.get_key();
         let live_res = if let Some(api_key) = has_api_key.as_deref() {
             fetch_bridge_snapshot(self.transport.as_ref(), req, api_key).await
         } else {
@@ -219,21 +284,25 @@ impl ApexDeskService {
                 // Best-effort ApexRanked & live lobby cross-linking ONLY in API-key mode
                 // so offline/mock SSR tests never consume extra transport responses.
                 if has_api_key.is_some() {
-                    let mut extra_names = self
-                        .enrich_als_snapshot_with_apexranked(&mut snap, &req.request_id)
-                        .await;
+                    let plat = snap.player.platform;
+                    let (mut extra_names, lobbies_res) = tokio::join!(
+                        self.enrich_als_snapshot_with_apexranked(&mut snap, &req.request_id),
+                        self.get_live_lobbies(plat, false),
+                    );
                     if req.kind == LookupKind::EaName {
                         extra_names.push(req.query.clone());
                     }
-                    self.attach_live_squad(&mut snap, &extra_names).await;
+                    self.attach_live_squad_from_lobbies(
+                        &mut snap,
+                        &extra_names,
+                        lobbies_res.ok().as_ref(),
+                    )
+                    .await;
                 } else {
                     self.attach_observed_teammates_only(&mut snap, &[]).await;
                 }
 
-                {
-                    let mut guard = self.live_cache.lock().await;
-                    guard.insert(dedup_key.to_string(), (Instant::now(), snap.clone()));
-                }
+                self.insert_live_cache(dedup_key.to_string(), snap.clone());
                 let store = self.store.clone();
                 let snap_save = snap.clone();
                 let q = req.query.clone();
@@ -246,6 +315,7 @@ impl ApexDeskService {
                 Ok(snap)
             }
             Err(err) => {
+                let cached_fallback = self.find_live_cached_fallback(req).await;
                 let fallback = cached_fallback.map(|mut s| {
                     s.request_id = req.request_id.clone();
                     for ev in &mut s.evidence {
@@ -419,11 +489,16 @@ impl ApexDeskService {
         }
     }
 
-    async fn attach_live_squad(&self, snap: &mut Snapshot, extra_names: &[String]) {
+    async fn attach_live_squad_from_lobbies(
+        &self,
+        snap: &mut Snapshot,
+        extra_names: &[String],
+        lobbies: Option<&LiveLobbiesSnapshot>,
+    ) {
         let candidates = Self::build_candidate_names(&snap.player.display_name, extra_names);
-        if let Ok(lobbies) = self.get_live_lobbies(snap.player.platform, false).await {
+        if let Some(lobbies) = lobbies {
             let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            if let Some(live_match) = find_live_squad_for_player(&lobbies, &candidate_refs) {
+            if let Some(live_match) = find_live_squad_for_player(lobbies, &candidate_refs) {
                 if !live_match.squadmates.is_empty() {
                     snap.squad_status = SquadStatus::Available;
                 }
@@ -440,15 +515,26 @@ impl ApexDeskService {
         request_id: String,
         refresh: bool,
     ) -> Result<Snapshot, AppError> {
-        let key = format!("lb:{}:{}", platform.as_str(), profile_slug.trim());
+        let normalized_slug = profile_slug
+            .trim()
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        let key = format!("lb:{}:{normalized_slug}", platform.as_str());
         if !refresh {
-            let guard = self.live_cache.lock().await;
-            if let Some((stored_at, cached)) = guard.get(&key) {
-                if stored_at.elapsed() < Duration::from_secs(120) {
-                    let mut hit = cached.clone();
-                    hit.request_id = request_id;
-                    return Ok(hit);
-                }
+            let hit_opt = {
+                let guard = lock_unpoisoned(&self.live_cache);
+                guard.get(&key).and_then(|(stored_at, cached)| {
+                    if stored_at.elapsed() < Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS) {
+                        let mut hit = cached.clone();
+                        hit.request_id = request_id.clone();
+                        Some(hit)
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(hit) = hit_opt {
+                return Ok(hit);
             }
         }
 
@@ -460,21 +546,20 @@ impl ApexDeskService {
         )
         .await?;
 
-        let extra_names = self
-            .enrich_apexranked_snapshot_with_als(
+        let (extra_names, lobbies_res) = tokio::join!(
+            self.enrich_apexranked_snapshot_with_als(
                 &mut snap,
                 &profile_slug,
                 platform,
                 &request_id,
                 refresh,
-            )
+            ),
+            self.get_live_lobbies(platform, false),
+        );
+        self.attach_live_squad_from_lobbies(&mut snap, &extra_names, lobbies_res.ok().as_ref())
             .await;
-        self.attach_live_squad(&mut snap, &extra_names).await;
 
-        {
-            let mut guard = self.live_cache.lock().await;
-            guard.insert(key, (Instant::now(), snap.clone()));
-        }
+        self.insert_live_cache(key, snap.clone());
         let store = self.store.clone();
         let snap_save = snap.clone();
         let slug_q = snap.player.profile_key.clone();
@@ -494,17 +579,24 @@ impl ApexDeskService {
         refresh: bool,
     ) -> Result<LiveLobbiesSnapshot, AppError> {
         if !refresh {
-            let guard = self.lobbies_cache.lock().await;
-            if let Some((ts, cached)) = guard.get(&platform) {
-                if ts.elapsed() < Duration::from_secs(LOBBIES_CACHE_TTL_SECS) {
-                    return Ok(cached.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.lobbies_cache);
+                guard.get(&platform).and_then(|(ts, cached)| {
+                    if ts.elapsed() < Duration::from_secs(LOBBIES_CACHE_TTL_SECS) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached) = cached_opt {
+                return Ok(cached);
             }
         }
 
         let snap = fetch_live_lobbies(self.transport.as_ref(), platform).await?;
         {
-            let mut guard = self.lobbies_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.lobbies_cache);
             guard.insert(platform, (Instant::now(), snap.clone()));
         }
         let store = self.store.clone();
@@ -535,11 +627,18 @@ impl ApexDeskService {
 
     pub async fn get_server_status(&self, refresh: bool) -> Result<ServerStatusSnapshot, AppError> {
         if !refresh {
-            let guard = self.servers_cache.lock().await;
-            if let Some((ts, cached)) = guard.as_ref() {
-                if ts.elapsed() < Duration::from_secs(SERVERS_CACHE_TTL_SECS) {
-                    return Ok(cached.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.servers_cache);
+                guard.as_ref().and_then(|(ts, cached)| {
+                    if ts.elapsed() < Duration::from_secs(SERVERS_CACHE_TTL_SECS) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached) = cached_opt {
+                return Ok(cached);
             }
         }
 
@@ -552,7 +651,7 @@ impl ApexDeskService {
 
         let status = fetch_server_status(self.transport.as_ref(), &api_key).await?;
         {
-            let mut guard = self.servers_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.servers_cache);
             *guard = Some((Instant::now(), status.clone()));
         }
         Ok(status)
@@ -566,32 +665,29 @@ impl ApexDeskService {
     ) -> Result<LeaderboardPage, AppError> {
         let clamped = page.clamp(1, 15);
         if !refresh {
-            let guard = self.leaderboard_cache.lock().await;
-            if let Some((ts, cached)) = guard.get(&(platform, clamped)) {
-                if ts.elapsed() < Duration::from_secs(120) {
-                    return Ok(cached.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.leaderboard_cache);
+                guard.get(&(platform, clamped)).and_then(|(ts, cached)| {
+                    if ts.elapsed() < Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached) = cached_opt {
+                return Ok(cached);
             }
         }
 
-        let mut lb = fetch_leaderboard_page(self.transport.as_ref(), platform, clamped).await?;
-        // Reuse cached live predator cap if available without firing a duplicate concurrent request;
-        // if cache is empty and key exists, fetch once.
-        let cached_cap = {
-            let guard = self.predator_cache.lock().await;
-            guard.as_ref().and_then(|(ts, cap)| {
-                if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                    Some(cap.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        let cap_opt = match cached_cap {
-            Some(c) => Some(c),
-            None => self.get_predator_cap(false).await.ok(),
-        };
-        if let Some(cap) = cap_opt {
+        let (lb_res, cap_res, lobbies_res) = tokio::join!(
+            fetch_leaderboard_page(self.transport.as_ref(), platform, clamped),
+            self.get_predator_cap(false),
+            self.get_live_lobbies(platform, false),
+        );
+
+        let mut lb = lb_res?;
+        if let Ok(cap) = cap_res {
             let cutoff = match platform {
                 Platform::Pc => cap.pc.cutoff_rp,
                 Platform::Ps4 => cap.ps4.cutoff_rp,
@@ -603,7 +699,7 @@ impl ApexDeskService {
             }
         }
 
-        if let Ok(lobbies) = self.get_live_lobbies(platform, false).await {
+        if let Ok(lobbies) = lobbies_res {
             let mut squad_size_by_name: HashMap<String, u32> = HashMap::new();
             let mut squad_size_by_slug: HashMap<String, u32> = HashMap::new();
             for lobby in &lobbies.lobbies {
@@ -653,7 +749,9 @@ impl ApexDeskService {
         }
 
         {
-            let mut guard = self.leaderboard_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.leaderboard_cache);
+            let ttl = Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS);
+            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
             guard.insert((platform, clamped), (Instant::now(), lb.clone()));
         }
         Ok(lb)
@@ -661,11 +759,18 @@ impl ApexDeskService {
 
     pub async fn get_predator_cap(&self, refresh: bool) -> Result<PredatorCapSnapshot, AppError> {
         if !refresh {
-            let guard = self.predator_cache.lock().await;
-            if let Some((ts, cached)) = guard.as_ref() {
-                if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                    return Ok(cached.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.predator_cache);
+                guard.as_ref().and_then(|(ts, cached)| {
+                    if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached) = cached_opt {
+                return Ok(cached);
             }
         }
 
@@ -677,7 +782,7 @@ impl ApexDeskService {
         };
         let cap = fetch_predator_cap(self.transport.as_ref(), &api_key).await?;
         {
-            let mut guard = self.predator_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.predator_cache);
             *guard = Some((Instant::now(), cap.clone()));
         }
         Ok(cap)
@@ -688,31 +793,34 @@ impl ApexDeskService {
         refresh: bool,
     ) -> Result<Vec<MapRotationSnapshot>, AppError> {
         if !refresh {
-            let guard = self.all_rotations_cache.lock().await;
-            if let Some((ts, cached)) = guard.as_ref() {
-                if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                    return Ok(cached.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.all_rotations_cache);
+                guard.as_ref().and_then(|(ts, cached)| {
+                    if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+                        Some(cached.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(cached) = cached_opt {
+                return Ok(cached);
             }
         }
 
         if let Some(api_key) = self.key_store.get_key() {
             let list = fetch_all_rotations_api(self.transport.as_ref(), &api_key).await?;
             {
-                let mut guard = self.all_rotations_cache.lock().await;
+                let mut guard = lock_unpoisoned(&self.all_rotations_cache);
                 *guard = Some((Instant::now(), list.clone()));
             }
             return Ok(list);
         }
 
-        // Fallback without API key: fetch BR Ranked + BR Pubs via ALS public HTML SSR
-        let now = Utc::now();
-        let ranked =
-            fetch_map_rotation(self.transport.as_ref(), RotationMode::BrRanked, now).await?;
-        let pubs = fetch_map_rotation(self.transport.as_ref(), RotationMode::BrPubs, now).await?;
-        let list = vec![ranked, pubs];
+        // Fallback without API key: single HTTP fetch + single DOM parse for BR Ranked & BR Pubs
+        let list = fetch_all_rotations_html(self.transport.as_ref(), Utc::now()).await?;
         {
-            let mut guard = self.all_rotations_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.all_rotations_cache);
             *guard = Some((Instant::now(), list.clone()));
         }
         Ok(list)
@@ -730,18 +838,25 @@ impl ApexDeskService {
         }
 
         if !refresh {
-            let guard = self.rotation_cache.lock().await;
-            if let Some((stored_at, snap)) = guard.get(&mode) {
-                if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                    return Ok(snap.clone());
-                }
+            let cached_opt = {
+                let guard = lock_unpoisoned(&self.rotation_cache);
+                guard.get(&mode).and_then(|(stored_at, snap)| {
+                    if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
+                        Some(snap.clone())
+                    } else {
+                        None
+                    }
+                })
+            };
+            if let Some(snap) = cached_opt {
+                return Ok(snap);
             }
         }
 
         let now = Utc::now();
         let snap = fetch_map_rotation(self.transport.as_ref(), mode, now).await?;
         {
-            let mut guard = self.rotation_cache.lock().await;
+            let mut guard = lock_unpoisoned(&self.rotation_cache);
             guard.insert(mode, (Instant::now(), snap.clone()));
         }
         Ok(snap)
@@ -775,7 +890,11 @@ impl ApexDeskService {
         .flatten()
     }
 
-    async fn find_ambiguous_candidates_by_name(&self, query: &str) -> Vec<PlayerCandidate> {
+    async fn find_ambiguous_candidates_by_name(
+        &self,
+        query: &str,
+        platform: Platform,
+    ) -> Vec<PlayerCandidate> {
         let store = self.store.clone();
         let target = query.to_lowercase();
         let summaries = tokio::task::spawn_blocking(move || store.list_cached_snapshots().ok())
@@ -787,7 +906,9 @@ impl ApexDeskService {
         summaries
             .into_iter()
             .filter(|s| {
-                s.namespace != DataNamespace::Sample && s.display_name.to_lowercase() == target
+                s.namespace != DataNamespace::Sample
+                    && s.platform == platform
+                    && s.display_name.to_lowercase() == target
             })
             .map(|s| PlayerCandidate {
                 source: s.source,
@@ -874,13 +995,13 @@ impl ApexDeskService {
 
     pub async fn clear_local_data(&self, scope: ClearScope) -> Result<ClearResult, AppError> {
         if matches!(scope, ClearScope::LiveCache | ClearScope::All) {
-            self.live_cache.lock().await.clear();
-            self.rotation_cache.lock().await.clear();
-            *self.all_rotations_cache.lock().await = None;
-            *self.predator_cache.lock().await = None;
-            self.leaderboard_cache.lock().await.clear();
-            self.lobbies_cache.lock().await.clear();
-            *self.servers_cache.lock().await = None;
+            lock_unpoisoned(&self.live_cache).clear();
+            lock_unpoisoned(&self.rotation_cache).clear();
+            *lock_unpoisoned(&self.all_rotations_cache) = None;
+            *lock_unpoisoned(&self.predator_cache) = None;
+            lock_unpoisoned(&self.leaderboard_cache).clear();
+            lock_unpoisoned(&self.lobbies_cache).clear();
+            *lock_unpoisoned(&self.servers_cache) = None;
         }
         let store = self.store.clone();
         tokio::task::spawn_blocking(move || store.clear_local_data(scope))
@@ -1071,15 +1192,32 @@ mod tests {
     use crate::providers::{BoxFuture, HttpResponse};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    enum MockMode {
+        Sequential(StdMutex<Vec<Result<HttpResponse, AppError>>>),
+        Routed(StdMutex<Vec<(String, Result<HttpResponse, AppError>)>>),
+    }
+
     struct MockTransport {
-        responses: Mutex<Vec<Result<HttpResponse, AppError>>>,
+        mode: MockMode,
         calls: AtomicUsize,
     }
 
     impl MockTransport {
         fn new(responses: Vec<Result<HttpResponse, AppError>>) -> Self {
             Self {
-                responses: Mutex::new(responses),
+                mode: MockMode::Sequential(StdMutex::new(responses)),
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn routed(routes: Vec<(&str, Result<HttpResponse, AppError>)>) -> Self {
+            Self {
+                mode: MockMode::Routed(StdMutex::new(
+                    routes
+                        .into_iter()
+                        .map(|(url, resp)| (url.to_string(), resp))
+                        .collect(),
+                )),
                 calls: AtomicUsize::new(0),
             }
         }
@@ -1088,16 +1226,35 @@ mod tests {
     impl HttpTransport for MockTransport {
         fn get_with_auth<'a>(
             &'a self,
-            _url: &'a str,
+            url: &'a str,
             _auth_header: Option<&'a str>,
         ) -> BoxFuture<'a, Result<HttpResponse, AppError>> {
             Box::pin(async move {
                 self.calls.fetch_add(1, Ordering::SeqCst);
-                let mut guard = self.responses.lock().await;
-                if guard.is_empty() {
-                    Err(AppError::new(ErrorCode::Timeout, "模拟超时"))
-                } else {
-                    guard.remove(0)
+                match &self.mode {
+                    MockMode::Sequential(m) => {
+                        let mut guard = lock_unpoisoned(m);
+                        if guard.is_empty() {
+                            Err(AppError::new(ErrorCode::Timeout, "模拟超时"))
+                        } else {
+                            guard.remove(0)
+                        }
+                    }
+                    MockMode::Routed(m) => {
+                        let mut guard = lock_unpoisoned(m);
+                        if let Some(pos) = guard
+                            .iter()
+                            .position(|(pat, _)| url == pat)
+                            .or_else(|| guard.iter().position(|(pat, _)| url.starts_with(pat)))
+                        {
+                            guard.remove(pos).1
+                        } else {
+                            Err(AppError::new(
+                                ErrorCode::Timeout,
+                                format!("未匹配路由的模拟请求：{url}"),
+                            ))
+                        }
+                    }
                 }
             })
         }
@@ -1399,32 +1556,44 @@ mod tests {
         }"#;
 
         let store = Store::open_in_memory().unwrap();
-        let transport = Arc::new(MockTransport::new(vec![
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/CrossPlayer~pc-abcd".into(),
-                body: ar_html.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/search?q=CrossPlayer&platform=PC".into(),
-                body: search_json.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://api.mozambiquehe.re/bridge?uid=1001122334455&platform=PC"
-                    .into(),
-                body: bridge_json.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
-                body: lobbies_json.into(),
-                retry_after_s: None,
-            }),
+        let transport = Arc::new(MockTransport::routed(vec![
+            (
+                "https://apexranked.com/CrossPlayer~pc-abcd",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/CrossPlayer~pc-abcd".into(),
+                    body: ar_html.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/api/search?q=CrossPlayer&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/search?q=CrossPlayer&platform=PC".into(),
+                    body: search_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://api.mozambiquehe.re/bridge?uid=1001122334455&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://api.mozambiquehe.re/bridge?uid=1001122334455&platform=PC"
+                        .into(),
+                    body: bridge_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/api/lobbies?platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
+                    body: lobbies_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
         ]));
 
         let svc = ApexDeskService::with_custom_transport(store, transport).unwrap();
@@ -1561,38 +1730,53 @@ mod tests {
         }"#;
 
         let store = Store::open_in_memory().unwrap();
-        let transport = Arc::new(MockTransport::new(vec![
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://api.mozambiquehe.re/bridge?player=BridgeHero&platform=PC"
-                    .into(),
-                body: bridge_json.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/search?q=BridgeHero&platform=PC".into(),
-                body: search_json.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/BridgeHero~pc-7777".into(),
-                body: ar_html.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
-                body: lobbies_json.into(),
-                retry_after_s: None,
-            }),
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://api.mozambiquehe.re/servers".into(),
-                body: servers_json.into(),
-                retry_after_s: None,
-            }),
+        let transport = Arc::new(MockTransport::routed(vec![
+            (
+                "https://api.mozambiquehe.re/bridge?player=BridgeHero&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://api.mozambiquehe.re/bridge?player=BridgeHero&platform=PC"
+                        .into(),
+                    body: bridge_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/api/search?q=BridgeHero&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/search?q=BridgeHero&platform=PC".into(),
+                    body: search_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/BridgeHero~pc-7777",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/BridgeHero~pc-7777".into(),
+                    body: ar_html.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/api/lobbies?platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
+                    body: lobbies_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://api.mozambiquehe.re/servers",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://api.mozambiquehe.re/servers".into(),
+                    body: servers_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
         ]));
 
         let svc = ApexDeskService::with_custom_transport(store, transport.clone()).unwrap();
@@ -1746,51 +1930,72 @@ mod tests {
         </body></html>"#;
 
         let store = Store::open_in_memory().unwrap();
-        let transport = Arc::new(MockTransport::new(vec![
+        let transport = Arc::new(MockTransport::routed(vec![
             // 1. get_leaderboard -> leaderboard page
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/?platform=PC".into(),
-                body: lb_html.into(),
-                retry_after_s: None,
-            }),
+            (
+                "https://apexranked.com/?platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/?platform=PC".into(),
+                    body: lb_html.into(),
+                    retry_after_s: None,
+                }),
+            ),
             // 2. get_leaderboard -> get_live_lobbies (populates observed_squads + annotates live_squad_size)
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
-                body: lobbies_json.into(),
-                retry_after_s: None,
-            }),
+            (
+                "https://apexranked.com/api/lobbies?platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/lobbies?platform=PC".into(),
+                    body: lobbies_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
             // 3. lookup_player -> bridge (EAOriginId != SteamAlias)
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://api.mozambiquehe.re/bridge?player=EAOriginId&platform=PC"
-                    .into(),
-                body: bridge_json.into(),
-                retry_after_s: None,
-            }),
+            (
+                "https://api.mozambiquehe.re/bridge?player=EAOriginId&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://api.mozambiquehe.re/bridge?player=EAOriginId&platform=PC"
+                        .into(),
+                    body: bridge_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
             // 4. lookup_player -> ApexRanked search matches UID -> SteamAlias
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/api/search?q=EAOriginId&platform=PC".into(),
-                body: search_json.into(),
-                retry_after_s: None,
-            }),
+            (
+                "https://apexranked.com/api/search?q=EAOriginId&platform=PC",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/api/search?q=EAOriginId&platform=PC".into(),
+                    body: search_json.into(),
+                    retry_after_s: None,
+                }),
+            ),
             // 5. lookup_player -> ApexRanked profile HTML for SteamAlias
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/SteamAlias~pc-1111".into(),
-                body: ar_html.into(),
-                retry_after_s: None,
-            }),
+            (
+                "https://apexranked.com/SteamAlias~pc-1111",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/SteamAlias~pc-1111".into(),
+                    body: ar_html.into(),
+                    retry_after_s: None,
+                }),
+            ),
             // 6. get_leaderboard with lobbies failure still succeeds cleanly
-            Ok(HttpResponse {
-                status: 200,
-                final_url: "https://apexranked.com/?platform=PC&page=2".into(),
-                body: lb_html.into(),
-                retry_after_s: None,
-            }),
-            Err(AppError::new(ErrorCode::Timeout, "大厅接口超时")),
+            (
+                "https://apexranked.com/?platform=PC&page=2",
+                Ok(HttpResponse {
+                    status: 200,
+                    final_url: "https://apexranked.com/?platform=PC&page=2".into(),
+                    body: lb_html.into(),
+                    retry_after_s: None,
+                }),
+            ),
+            (
+                "https://apexranked.com/api/lobbies?platform=PC",
+                Err(AppError::new(ErrorCode::Timeout, "大厅接口超时")),
+            ),
         ]));
 
         let svc = ApexDeskService::with_custom_transport(store, transport).unwrap();
@@ -1832,10 +2037,152 @@ mod tests {
             .any(|m| m.teammate_name == "StackMateB" && m.times_seen == 1));
 
         // Clear lobbies_cache so page 2 triggers a failing lobby fetch, ensuring leaderboard still succeeds
-        svc.lobbies_cache.lock().await.clear();
+        lock_unpoisoned(&svc.lobbies_cache).clear();
         let _ = svc.clear_api_key().await;
         let lb2 = svc.get_leaderboard(Platform::Pc, 2, true).await.unwrap();
         assert_eq!(lb2.entries.len(), 2);
         assert_eq!(lb2.entries[0].live_squad_size, None);
+    }
+
+    #[tokio::test]
+    async fn in_flight_guard_cleans_up_on_cancellation_and_never_deadlocks() {
+        use tokio::sync::Notify;
+
+        struct BlockingFirstTransport {
+            started: Arc<Notify>,
+            calls: AtomicUsize,
+        }
+
+        impl HttpTransport for BlockingFirstTransport {
+            fn get_with_auth<'a>(
+                &'a self,
+                _url: &'a str,
+                _auth_header: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<HttpResponse, AppError>> {
+                Box::pin(async move {
+                    let n = self.calls.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        self.started.notify_one();
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(HttpResponse {
+                        status: 200,
+                        final_url: "https://apexlegendsstatus.com/profile/uid/PC/1004612662532"
+                            .into(),
+                        body: SYNTHETIC_ALS_UID_HTML.into(),
+                        retry_after_s: None,
+                    })
+                })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let transport = Arc::new(BlockingFirstTransport {
+            started: started.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let store = Store::open_in_memory().unwrap();
+        let svc = Arc::new(ApexDeskService::with_custom_transport(store, transport).unwrap());
+
+        let req = LookupRequest {
+            request_id: "cancel-1".into(),
+            query: "1004612662532".into(),
+            kind: LookupKind::AlsProfileKey,
+            platform: Platform::Pc,
+            mode: DataMode::Live,
+            refresh: true,
+        };
+
+        let svc1 = svc.clone();
+        let req1 = req.clone();
+        let handle = tokio::spawn(async move { svc1.lookup_player(req1).await });
+        started.notified().await;
+
+        // Spawn a second subscriber that attaches to the in-flight key
+        let svc2 = svc.clone();
+        let req2 = req.clone();
+        let waiter = tokio::spawn(async move { svc2.lookup_player(req2).await });
+        tokio::task::yield_now().await;
+
+        // Cancel the primary request mid-flight
+        handle.abort();
+        let _ = handle.await;
+
+        // Waiter must wake up with error instead of deadlocking, and in_flight must be empty
+        let waiter_res = tokio::time::timeout(Duration::from_secs(2), waiter)
+            .await
+            .expect("waiter must not deadlock")
+            .unwrap();
+        assert!(waiter_res.is_err());
+        assert!(lock_unpoisoned(&svc.in_flight).is_empty());
+
+        // Subsequent lookup for the exact same key succeeds cleanly
+        let ok = svc.lookup_player(req).await.unwrap();
+        assert_eq!(ok.player.display_name, "CS");
+    }
+
+    #[tokio::test]
+    async fn all_rotations_fallback_uses_single_http_fetch_and_platform_scoped_ambiguity() {
+        let map_html = r#"
+        <html><body>
+          <div class="curmap-overview-card" onclick="location.href = '/current-map/battle_royale/pubs';">
+            <h2>BR Pubs</h2>
+            <div class="container sdcat"><h2>Storm Point</h2><div data-start="1798702200" data-end="1798707600"></div></div>
+          </div>
+          <div class="curmap-overview-card" onclick="location.href = '/current-map/battle_royale/ranked';">
+            <h2>BR Ranked</h2>
+            <div class="container brranked"><h2>World's Edge</h2><div data-start="1798702200" data-end="1798718400"></div></div>
+          </div>
+        </body></html>"#;
+
+        let store = Store::open_in_memory().unwrap();
+        let transport = Arc::new(MockTransport::routed(vec![(
+            "https://apexlegendsstatus.com/current-map",
+            Ok(HttpResponse {
+                status: 200,
+                final_url: "https://apexlegendsstatus.com/current-map".into(),
+                body: map_html.into(),
+                retry_after_s: None,
+            }),
+        )]));
+        let svc = ApexDeskService::with_custom_transport(store, transport.clone()).unwrap();
+
+        let rotations = svc.get_all_rotations(true).await.unwrap();
+        assert_eq!(rotations.len(), 2);
+        assert_eq!(rotations[0].mode, RotationMode::BrRanked);
+        assert_eq!(rotations[1].mode, RotationMode::BrPubs);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+
+        // Verify platform filtering on find_ambiguous_candidates_by_name
+        let base = svc
+            .confirm_import(ImportConfirmRequest {
+                display_name: "SameName".into(),
+                profile_key: Some("1001".into()),
+                verified_uid: None,
+                platform: Platform::Pc,
+                rank: None,
+                current_rp: Some(10000),
+                season: None,
+                split: None,
+                raw_text: "Wraith\nLasted 10m 0s\nBR▲50\n10,000 RP".into(),
+            })
+            .await
+            .unwrap();
+        let mut ps4_copy = base.clone();
+        ps4_copy.player.platform = Platform::Ps4;
+        ps4_copy.player.profile_key = "2002".into();
+        svc.store.save_snapshot(&ps4_copy).unwrap();
+
+        let pc_cands = svc
+            .find_ambiguous_candidates_by_name("SameName", Platform::Pc)
+            .await;
+        assert_eq!(pc_cands.len(), 1);
+        assert_eq!(pc_cands[0].platform, Platform::Pc);
+
+        // Verify live_cache is bounded at MAX_LIVE_CACHE_ENTRIES (64)
+        for i in 0..80 {
+            svc.insert_live_cache(format!("key-{i}"), base.clone());
+        }
+        assert!(lock_unpoisoned(&svc.live_cache).len() <= MAX_LIVE_CACHE_ENTRIES);
     }
 }

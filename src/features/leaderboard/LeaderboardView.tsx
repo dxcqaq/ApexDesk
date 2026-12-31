@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import {
@@ -6,6 +6,7 @@ import {
   formatLocalTimeShort,
   formatSignedRp,
   formatThousands,
+  formatTierZh,
   translateParty,
   translatePresenceText,
 } from '../../api/legends';
@@ -17,13 +18,6 @@ export interface LeaderboardViewProps {
   api: ApexDeskApi;
   onSelectPlayer: (entry: LeaderboardEntry) => void;
   onOpenExternal: () => void;
-}
-
-function formatTierZh(tier: string): string {
-  const lower = tier.trim().toLowerCase();
-  if (lower.includes('predator')) return 'Apex 猎杀者';
-  if (lower.includes('master')) return '大师';
-  return tier;
 }
 
 function rankColor(rank: number): string {
@@ -55,17 +49,30 @@ export function LeaderboardView({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadPage = useCallback(
     async (plat: Platform, pg: number, refresh: boolean) => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
         const res = await api.getLeaderboard(plat, pg, refresh);
+        if (loadSeqRef.current !== seq) return;
         setData(res);
       } catch (e) {
+        if (loadSeqRef.current !== seq) return;
         setErrorMsg((e as AppError).message || '无法加载实时猎杀排行榜。');
       } finally {
-        setLoading(false);
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [api],
@@ -75,7 +82,7 @@ export function LeaderboardView({
     void loadPage(platform, page, false);
   }, [platform, page, loadPage]);
 
-  const entries = data?.entries ?? [];
+  const entries = useMemo(() => data?.entries ?? [], [data]);
 
   const liveOrStackedCount = useMemo(
     () => entries.filter(isLiveOrStacked).length,
@@ -414,14 +421,7 @@ export function LeaderboardView({
                   return (
                     <tr
                       key={`${entry.rank}-${entry.profile_slug}`}
-                      tabIndex={0}
                       onClick={() => onSelectPlayer(entry)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' || e.key === ' ') {
-                          e.preventDefault();
-                          onSelectPlayer(entry);
-                        }
-                      }}
                     >
                       <td>
                         <span

@@ -75,13 +75,6 @@ export function HistoryView({
                   <tr
                     key={item.id}
                     onClick={() => onOpenRecent(item)}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onOpenRecent(item);
-                      }
-                    }}
                   >
                     <td>
                       <div className="legend-cell" style={{ gap: 11 }}>
@@ -102,7 +95,7 @@ export function HistoryView({
                           <SafeImage
                             src={item.avatar_url}
                             alt={`${item.display_name} 头像`}
-                            style={{ width: '100%', height: '100%', objectFit: 'contain' }}
+                            style={{ width: '100%', height: '100%', objectFit: 'cover' }}
                             fallback={<RankEmblem rank={item.rank} size={30} />}
                           />
                         </div>
@@ -224,13 +217,6 @@ export function HistoryView({
                   <tr
                     key={`${s.composite_key}-${s.season ?? 'na'}-${s.split ?? 'na'}`}
                     onClick={() => onOpenCached(s)}
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        onOpenCached(s);
-                      }
-                    }}
                   >
                     <td>
                       <div className="legend-cell" style={{ gap: 11 }}>

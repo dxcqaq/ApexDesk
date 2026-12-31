@@ -55,7 +55,6 @@ pub fn run() {
             commands::get_api_key_status,
             commands::save_api_key,
             commands::clear_api_key,
-            commands::list_sample_profiles,
             commands::list_recent,
             commands::remove_recent,
             commands::load_cached,

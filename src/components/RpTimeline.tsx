@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { formatLegendName, formatSignedRp, formatThousands } from '../api/legends';
 import type { RankedCard } from '../api/types';
 
@@ -13,6 +13,16 @@ interface PlotPoint {
   y: number;
   card: RankedCard & { rp_after: number };
 }
+
+const CHART_WIDTH = 680;
+const CHART_HEIGHT = 172;
+const PAD_LEFT = 68;
+const PAD_RIGHT = 38;
+const PAD_TOP = 30;
+const PAD_BOTTOM = 36;
+const PLOT_W = CHART_WIDTH - PAD_LEFT - PAD_RIGHT;
+const PLOT_H = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
+const BASELINE_Y = CHART_HEIGHT - PAD_BOTTOM;
 
 /**
  * Monotone cubic Bezier path (Fritsch-Carlson) so the curve glides smoothly
@@ -72,68 +82,103 @@ export function RpTimeline({ cards, currentRp, gapWarning }: RpTimelineProps) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
 
-  // Chart renders oldest -> newest using only valid rp_after values (no interpolation)
-  const validChronological = [...cards]
-    .reverse()
-    .filter((c): c is RankedCard & { rp_after: number } => c.rp_after !== null);
+  const chart = useMemo(() => {
+    // Chart renders oldest -> newest using only valid rp_after values (no interpolation)
+    const validChronological = [...cards]
+      .reverse()
+      .filter((c): c is RankedCard & { rp_after: number } => c.rp_after !== null);
 
-  if (validChronological.length === 0) {
+    if (validChronological.length === 0) {
+      return null;
+    }
+
+    const latestCardRp = validChronological[validChronological.length - 1]?.rp_after ?? null;
+    const values = validChronological.map((c) => c.rp_after);
+    const minVal = Math.min(...values);
+    const maxVal = Math.max(...values);
+    const midVal = Math.round((minVal + maxVal) / 2);
+    const span = Math.max(1, maxVal - minVal);
+    const netWindowDelta = validChronological.reduce((acc, c) => acc + c.rp_delta, 0);
+
+    const points: PlotPoint[] = validChronological.map((card, idx) => {
+      const x =
+        validChronological.length === 1
+          ? PAD_LEFT + PLOT_W / 2
+          : PAD_LEFT + (PLOT_W * idx) / (validChronological.length - 1);
+      const y =
+        validChronological.length === 1 || maxVal === minVal
+          ? PAD_TOP + PLOT_H / 2
+          : PAD_TOP + PLOT_H - ((card.rp_after - minVal) / span) * PLOT_H;
+      return { x, y, card };
+    });
+
+    const linePath = buildMonotonePath(points);
+    const firstPt = points[0]!;
+    const lastPt = points[points.length - 1]!;
+    const areaPath =
+      points.length > 1
+        ? `${linePath} L ${lastPt.x.toFixed(1)} ${BASELINE_Y.toFixed(1)} L ${firstPt.x.toFixed(1)} ${BASELINE_Y.toFixed(1)} Z`
+        : '';
+
+    const minIdx = values.indexOf(minVal);
+    const maxIdx = values.indexOf(maxVal);
+    const dense = points.length > 8;
+    const labelStride = points.length > 14 ? 3 : 2;
+    const hasEndedAt = validChronological.some((c) => c.ended_at_utc);
+
+    return {
+      latestCardRp,
+      minVal,
+      maxVal,
+      midVal,
+      netWindowDelta,
+      points,
+      linePath,
+      areaPath,
+      minIdx,
+      maxIdx,
+      dense,
+      labelStride,
+      hasEndedAt,
+    };
+  }, [cards]);
+
+  if (!chart) {
     return null;
   }
 
-  const latestCardRp = validChronological[validChronological.length - 1]?.rp_after ?? null;
+  const {
+    latestCardRp,
+    minVal,
+    maxVal,
+    midVal,
+    netWindowDelta,
+    points,
+    linePath,
+    areaPath,
+    minIdx,
+    maxIdx,
+    dense,
+    labelStride,
+    hasEndedAt,
+  } = chart;
+
   const profileDiff =
     currentRp !== null && latestCardRp !== null && currentRp !== latestCardRp
       ? currentRp - latestCardRp
       : null;
 
-  const width = 680;
-  const height = 172;
-  const padLeft = 68;
-  const padRight = 38;
-  const padTop = 30;
-  const padBottom = 36;
-
-  const values = validChronological.map((c) => c.rp_after);
-  const minVal = Math.min(...values);
-  const maxVal = Math.max(...values);
-  const midVal = Math.round((minVal + maxVal) / 2);
-  const span = Math.max(1, maxVal - minVal);
-  const plotW = width - padLeft - padRight;
-  const plotH = height - padTop - padBottom;
-  const baselineY = height - padBottom;
-
-  const netWindowDelta = validChronological.reduce((acc, c) => acc + c.rp_delta, 0);
-
-  const points: PlotPoint[] = validChronological.map((card, idx) => {
-    const x =
-      validChronological.length === 1
-        ? padLeft + plotW / 2
-        : padLeft + (plotW * idx) / (validChronological.length - 1);
-    const y =
-      validChronological.length === 1 || maxVal === minVal
-        ? padTop + plotH / 2
-        : padTop + plotH - ((card.rp_after - minVal) / span) * plotH;
-    return { x, y, card };
-  });
-
-  const linePath = buildMonotonePath(points);
-  const firstPt = points[0]!;
-  const lastPt = points[points.length - 1]!;
-  const areaPath =
-    points.length > 1
-      ? `${linePath} L ${lastPt.x.toFixed(1)} ${baselineY.toFixed(1)} L ${firstPt.x.toFixed(1)} ${baselineY.toFixed(1)} Z`
-      : '';
+  const width = CHART_WIDTH;
+  const height = CHART_HEIGHT;
+  const padLeft = PAD_LEFT;
+  const padRight = PAD_RIGHT;
+  const padTop = PAD_TOP;
+  const plotH = PLOT_H;
+  const baselineY = BASELINE_Y;
 
   const areaGradId = `rp-area-${uid}`;
   const lineGradId = `rp-line-${uid}`;
   const glowFilterId = `rp-glow-${uid}`;
-
-  // Select key indices when many matches exist so labels never overlap
-  const minIdx = values.indexOf(minVal);
-  const maxIdx = values.indexOf(maxVal);
-  const dense = points.length > 8;
-  const labelStride = points.length > 14 ? 3 : 2;
 
   const shouldShowValueLabel = (idx: number) => {
     if (hoveredIdx === idx) return true;
@@ -187,7 +232,7 @@ export function RpTimeline({ cards, currentRp, gapWarning }: RpTimelineProps) {
                 </span>
                 ）
               </span>
-            ) : validChronological.some((c) => c.ended_at_utc) ? (
+            ) : hasEndedAt ? (
               '按来源时间戳与记录顺序展示，悬停节点查看单局详情，缺值不插值'
             ) : (
               '来源未提供逐局结束时间，按窗口顺序从旧到新展示（不生成空白日期）'
@@ -346,6 +391,8 @@ export function RpTimeline({ cards, currentRp, gapWarning }: RpTimelineProps) {
           return (
             <g
               key={p.card.display_order}
+              tabIndex={0}
+              aria-label={`第 ${p.card.display_order} 局 ${formatLegendName(p.card.legend)} 赛后 ${formatThousands(p.card.rp_after)} RP ${formatSignedRp(p.card.rp_delta)}`}
               style={{ cursor: 'pointer' }}
               onMouseEnter={() => setHoveredIdx(idx)}
               onFocus={() => setHoveredIdx(idx)}

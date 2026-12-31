@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Version-0.5.0-e63946?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React-111319?style=flat-square" alt="Rust + Tauri 2 + React" />
-  <img src="https://img.shields.io/badge/Tests-32%20FE%20%2B%2033%20Rust%20Passing-34d399?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-36%20FE%20%2B%2045%20Rust%20Passing-34d399?style=flat-square" alt="Tests Passing" />
 </p>
 
 </div>
@@ -89,7 +89,7 @@ ApexDesk 不内置共享密钥，也不上传用户密钥。强烈建议花 2 �
 
 - **密钥物理隔离**：个人 API Key 仅保存于 `%APPDATA%\com.dxcqaq.apexdesk\als-api.key`，前端永远只能读取尾部遮罩状态（`••••••••xxxx`）；Rust 网络层强制 `Authorization` 请求头**仅允许发往 `https://api.mozambiquehe.re`**，并内置 550ms 礼貌限速与错误脱敏（自动抹除 24+ 位十六进制密钥、Cookie 与本机路径）。
 - **严格 CSP 与 URL 白名单**：Tauri CSP 显式锁定允许加载的图片域名；所有外部原站跳转按钮均走 Rust 后端强校验白名单，拒绝任意 URL 注入。
-- **本地 SQLite 安全容错**：数据存储于 `%APPDATA%\com.dxcqaq.apexdesk\apexdesk.sqlite`，支持事务化版本迁移（v1 → v2 → v3），遇到损坏或不兼容版本时保留原文件并自动降级为内存模式运行；用户可在「设置」中随时关闭历史记录或按范围清除本地数据（清理操作绝不影响已导出的 PNG 战报文件）。
+- **本地 SQLite 安全容错**：数据存储于 `%APPDATA%\com.dxcqaq.apexdesk\apexdesk.sqlite`，开启 `WAL` + `busy_timeout` 与全套查询索引，支持事务化版本迁移（v1 → v4），遇到损坏或不兼容版本时保留原文件并自动降级为内存模式运行；用户可在「设置」中随时关闭历史记录或按范围清除本地数据（清理操作绝不影响已导出的 PNG 战报文件）。
 - **Git 仓库洁净保护**：[.gitignore](.gitignore) 严格屏蔽 `.env`、`*.key`、`*.sqlite`、`*.exe`、`*.msi`、`/dist/`、`/src-tauri/target/` 等所有敏感与构建文件。
 
 ---
@@ -136,12 +136,12 @@ npm ci
 # 2. 离线样本基线脚本校验
 node scripts/verify-samples.mjs
 
-# 3. 前端类型检查、单元测试与验收测试（32 项）及生产构建
+# 3. 前端类型检查、单元测试与验收测试（36 项）及生产构建
 npm run typecheck
 npm test
 npm run build
 
-# 4. Rust 格式检查、Clippy 静态检查（零警告）与单元测试（33 项）
+# 4. Rust 格式检查、Clippy 静态检查（零警告）与单元测试（45 项）
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml

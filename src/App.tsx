@@ -1,7 +1,7 @@
 import { FormEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { tauriApi, type ApexDeskApi } from './api/client';
-import { formatLegendName, formatThousands } from './api/legends';
+import { formatLegendName, formatThousands, formatTierZh } from './api/legends';
 import type {
   ApiKeyStatus,
   AppError,
@@ -165,6 +165,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
   const requestSeqRef = useRef(0);
   const activeRequestIdRef = useRef<string | null>(null);
   const inFlightKeyRef = useRef<string | null>(null);
+  const dashSeqRef = useRef(0);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const searchWrapRef = useRef<HTMLDivElement | null>(null);
   const searchSeqRef = useRef(0);
@@ -190,6 +191,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
 
   const refreshDashboard = useCallback(
     async (force = false) => {
+      const seq = ++dashSeqRef.current;
       setLoadingDash(true);
       const [capR, rotR, lbR, lobR] = await Promise.allSettled([
         api.getPredatorCap(force),
@@ -197,6 +199,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
         api.getLeaderboard('PC', 1, force),
         api.getLiveLobbies('PC', force),
       ]);
+      if (dashSeqRef.current !== seq) return;
       if (capR.status === 'fulfilled') setPredatorCap(capR.value);
       if (rotR.status === 'fulfilled') setDashRotations(rotR.value);
       if (lbR.status === 'fulfilled') setTopLeaderboard(lbR.value);
@@ -228,6 +231,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     void refreshDashboard(false);
     return () => {
       active = false;
+      dashSeqRef.current += 1;
     };
   }, [api, refreshDashboard]);
 
@@ -350,6 +354,19 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     }
   }, [activeSuggestionIdx, dropdownItems.length]);
 
+  useEffect(() => {
+    if (!showDropdown || activeSuggestionIdx < 0) return;
+    const activeId = `search-opt-${activeSuggestionIdx}`;
+    document.getElementById(activeId)?.scrollIntoView?.({ block: 'nearest' });
+  }, [showDropdown, activeSuggestionIdx]);
+
+  // Immediately clear stale online suggestions when platform changes
+  useEffect(() => {
+    searchSeqRef.current += 1;
+    setOnlineSuggestions([]);
+    setActiveSuggestionIdx(-1);
+  }, [platform]);
+
   // Debounced instant online player search suggestions (260ms) in EA ID mode
   useEffect(() => {
     const trimmed = query.trim();
@@ -365,12 +382,31 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
       return;
     }
 
+    const isFocused = document.activeElement === searchInputRef.current;
+    if (!suggestionsOpen || !isFocused) {
+      searchSeqRef.current += 1;
+      return;
+    }
+
     const seq = ++searchSeqRef.current;
     const timer = window.setTimeout(() => {
+      if (
+        searchSeqRef.current !== seq ||
+        suppressSuggestRef.current ||
+        document.activeElement !== searchInputRef.current
+      ) {
+        return;
+      }
       api
         .searchPlayers(trimmed, platform)
         .then((res) => {
-          if (searchSeqRef.current !== seq || suppressSuggestRef.current) return;
+          if (
+            searchSeqRef.current !== seq ||
+            suppressSuggestRef.current ||
+            document.activeElement !== searchInputRef.current
+          ) {
+            return;
+          }
           setOnlineSuggestions(res);
           if (res.length > 0) {
             setSuggestionsOpen(true);
@@ -385,7 +421,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     return () => {
       window.clearTimeout(timer);
     };
-  }, [api, kind, platform, query]);
+  }, [api, kind, platform, query, suggestionsOpen]);
 
   // Click outside closes search suggestion dropdown
   useEffect(() => {
@@ -401,14 +437,18 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [suggestionsOpen]);
 
-  const cancelInFlight = useCallback(() => {
-    if (!isLoading) return;
+  const invalidateInFlightLookup = useCallback(() => {
     activeRequestIdRef.current = null;
     inFlightKeyRef.current = null;
     setIsLoading(false);
     setLoadingLabel('');
+  }, []);
+
+  const cancelInFlight = useCallback(() => {
+    if (!isLoading) return;
+    invalidateInFlightLookup();
     notify('已取消本次在线查询。');
-  }, [isLoading, notify]);
+  }, [isLoading, invalidateInFlightLookup, notify]);
 
   // Global keyboard shortcuts: Esc closes dropdown or cancels loading; '/' focuses query input
   useEffect(() => {
@@ -453,6 +493,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     ) => {
       const validationErr = validateClientInput(targetQuery, targetKind);
       if (validationErr) {
+        invalidateInFlightLookup();
         setInputError(validationErr);
         return;
       }
@@ -460,7 +501,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
 
       const normalized = targetQuery.trim();
       const dedupKey = `live:${targetPlatform}:${targetKind}:${normalized.toLowerCase()}:${refresh}`;
-      if (isLoading && inFlightKeyRef.current === dedupKey) {
+      if (inFlightKeyRef.current === dedupKey) {
         return;
       }
 
@@ -517,7 +558,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
         api.getProviderHealth().then(setProviderHealth).catch(() => {});
       }
     },
-    [api, isLoading, refreshLocalLists],
+    [api, invalidateInFlightLookup, refreshLocalLists],
   );
 
   // Direct click on ANY Predator Leaderboard player -> exact profile + live match history + ALS/Live Squad enrichment!
@@ -726,17 +767,30 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
     if (cand.source === 'manual_import') {
-      const loaded = await api.loadCached({
-        namespace: 'manual_import',
-        source: cand.source,
-        platform: cand.platform,
-        profile_key: cand.profile_key,
-        season: null,
-        split: null,
-      });
-      if (loaded) {
-        setSnapshot(loaded);
-        setLookupError(null);
+      invalidateInFlightLookup();
+      const seq = ++requestSeqRef.current;
+      const reqId = `cand-manual-${seq}`;
+      activeRequestIdRef.current = reqId;
+      try {
+        const loaded = await api.loadCached({
+          namespace: 'manual_import',
+          source: cand.source,
+          platform: cand.platform,
+          profile_key: cand.profile_key,
+          season: null,
+          split: null,
+        });
+        if (activeRequestIdRef.current !== reqId) return;
+        activeRequestIdRef.current = null;
+        if (loaded) {
+          setSnapshot(loaded);
+          setLookupError(null);
+          return;
+        }
+      } catch (e) {
+        if (activeRequestIdRef.current !== reqId) return;
+        activeRequestIdRef.current = null;
+        notify((e as AppError).message || '读取本地手动导入快照失败。');
         return;
       }
     }
@@ -759,19 +813,32 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
       return;
     }
     if (entry.namespace === 'manual_import') {
-      const loaded = await api.loadCached({
-        namespace: 'manual_import',
-        source: entry.source,
-        platform: entry.platform,
-        profile_key: entry.profile_key,
-        season: null,
-        split: null,
-      });
-      if (loaded) {
-        setQuery(entry.display_name);
-        setSnapshot(loaded);
-        setLookupError(null);
-        setWindowMode('recent5');
+      invalidateInFlightLookup();
+      const seq = ++requestSeqRef.current;
+      const reqId = `recent-manual-${seq}`;
+      activeRequestIdRef.current = reqId;
+      try {
+        const loaded = await api.loadCached({
+          namespace: 'manual_import',
+          source: entry.source,
+          platform: entry.platform,
+          profile_key: entry.profile_key,
+          season: null,
+          split: null,
+        });
+        if (activeRequestIdRef.current !== reqId) return;
+        activeRequestIdRef.current = null;
+        if (loaded) {
+          setQuery(entry.display_name);
+          setSnapshot(loaded);
+          setLookupError(null);
+          setWindowMode('recent5');
+          return;
+        }
+      } catch (e) {
+        if (activeRequestIdRef.current !== reqId) return;
+        activeRequestIdRef.current = null;
+        notify((e as AppError).message || '读取本地手动导入快照失败。');
         return;
       }
     }
@@ -785,6 +852,10 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     searchSeqRef.current += 1;
     setSuggestionsOpen(false);
     setActiveSuggestionIdx(-1);
+    invalidateInFlightLookup();
+    const seq = ++requestSeqRef.current;
+    const reqId = `cached-${seq}`;
+    activeRequestIdRef.current = reqId;
     try {
       const loaded = await api.loadCached({
         namespace: summary.namespace,
@@ -794,6 +865,8 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
         season: summary.season,
         split: summary.split,
       });
+      if (activeRequestIdRef.current !== reqId) return;
+      activeRequestIdRef.current = null;
       if (loaded) {
         setPlatform(summary.platform);
         setQuery(summary.display_name);
@@ -805,6 +878,8 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
         notify('未找到对应本地快照。');
       }
     } catch (e) {
+      if (activeRequestIdRef.current !== reqId) return;
+      activeRequestIdRef.current = null;
       notify((e as AppError).message || '读取本地快照失败。');
     }
   }
@@ -828,15 +903,17 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
     }
   }
 
-  async function handleSaveApiKey(rawKey: string) {
+  async function handleSaveApiKey(rawKey: string): Promise<boolean> {
     try {
       const status = await api.saveApiKey(rawKey);
       setApiKeyStatus(status);
       api.getProviderHealth().then(setProviderHealth).catch(() => {});
       notify(`本机 API Key 已保存（${status.masked_hint ?? '已生效'}），正在刷新在线总览。`);
       void refreshDashboard(true);
+      return true;
     } catch (e) {
       notify((e as AppError).message || '保存 API Key 失败。');
+      return false;
     }
   }
 
@@ -965,7 +1042,12 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                 id="platform-select"
                 className="select-input"
                 value={platform}
-                onChange={(e) => setPlatform(e.target.value as Platform)}
+                onChange={(e) => {
+                  searchSeqRef.current += 1;
+                  setOnlineSuggestions([]);
+                  setActiveSuggestionIdx(-1);
+                  setPlatform(e.target.value as Platform);
+                }}
               >
                 <option value="PC">PC</option>
                 <option value="PS4">PS4</option>
@@ -1077,6 +1159,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                       ? '点击带出查过的账号，或输入 EA ID / 片段实时匹配…'
                       : '点击带出查过的 UID，或输入数字 UID 实时查询…'
                   }
+                  role="combobox"
                   autoComplete="off"
                   aria-autocomplete="list"
                   aria-expanded={showDropdown}
@@ -1251,6 +1334,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                         {filteredOnlineSuggestions.map((s, offset) => {
                           const idx = matchedLocalItems.length + offset;
                           const isActive = activeSuggestionIdx === idx;
+                          const tierZh = s.rank_name ? formatTierZh(s.rank_name) : null;
                           return (
                             <button
                               key={`online:${s.platform}-${s.profile_slug ?? s.player_uid ?? s.display_name}`}
@@ -1258,6 +1342,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                               type="button"
                               role="option"
                               aria-selected={isActive}
+                              aria-label={`${s.display_name} ${s.platform}${s.ladder_pos != null ? ` #${s.ladder_pos}` : ''}${tierZh ? ` ${tierZh}` : ''}${s.rp != null ? ` ${formatThousands(s.rp)} RP` : ''}`}
                               className={`search-suggestion-item ${isActive ? 'active' : ''}`}
                               onMouseDown={(e) => e.preventDefault()}
                               onMouseEnter={() => setActiveSuggestionIdx(idx)}
@@ -1280,13 +1365,13 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                                     whiteSpace: 'nowrap',
                                   }}
                                 >
-                                  {s.display_name}
+                                  {renderHighlightedMatch(s.display_name, trimmedQuery)}
                                 </span>
                                 <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                                   {s.ladder_pos != null
                                     ? `#${s.ladder_pos}`
-                                    : s.rank_name ?? s.platform}
-                                  {s.ladder_pos != null && s.rank_name ? ` · ${s.rank_name}` : ''}
+                                    : tierZh ?? s.platform}
+                                  {s.ladder_pos != null && tierZh ? ` · ${tierZh}` : ''}
                                   {s.legend ? ` · ${formatLegendName(s.legend)}` : ''}
                                 </span>
                               </div>
@@ -1435,6 +1520,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                       type="button"
                       className="btn btn-sm"
                       onClick={() => {
+                        invalidateInFlightLookup();
                         setLookupError(null);
                         setSnapshot(null);
                       }}
@@ -1474,6 +1560,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
                   onSelectCard={setSelectedCard}
                   onSelectTeammate={onSelectPlayerName}
                   onBackToDashboard={() => {
+                    invalidateInFlightLookup();
                     setSnapshot(null);
                     setLookupError(null);
                   }}
@@ -1633,6 +1720,7 @@ export function App({ api = tauriApi, nowProvider }: AppProps) {
         initialCurrentRp={snapshot?.current_rp ?? null}
         onClose={() => setImportOpen(false)}
         onImported={(imported) => {
+          invalidateInFlightLookup();
           setActiveTab('search');
           setSnapshot(imported);
           setLookupError(null);

@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -12,7 +13,7 @@ use crate::domain::{
 };
 use crate::error::{AppError, ErrorCode};
 
-const DB_SCHEMA_VERSION: i32 = 3;
+const DB_SCHEMA_VERSION: i32 = 4;
 
 pub struct Store {
     conn: Mutex<Connection>,
@@ -56,7 +57,9 @@ impl Store {
                 "无法打开本地数据库文件，原文件已保留，当前暂用内存模式。",
             )
         })?;
+        let _ = conn.busy_timeout(Duration::from_secs(5));
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
+        let _ = conn.pragma_update(None, "synchronous", "NORMAL");
         let _ = conn.pragma_update(None, "foreign_keys", "ON");
         run_migrations(&conn)?;
         Ok(Self {
@@ -185,31 +188,31 @@ impl Store {
             profile_key
         );
 
-        let payload: Option<String> = match (season, split) {
+        let row_data: Option<(String, String)> = match (season, split) {
             (Some(s), Some(sp)) => conn
                 .query_row(
-                    "SELECT payload_json FROM snapshots
+                    "SELECT payload_json, updated_at_utc FROM snapshots
                      WHERE composite_key = ?1 AND season_key = ?2 AND split_key = ?3
                      ORDER BY updated_at_utc DESC LIMIT 1",
                     params![composite_key, i64::from(s), i64::from(sp)],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| AppError::new(ErrorCode::StorageError, "读取本地缓存失败。"))?,
             _ => conn
                 .query_row(
-                    "SELECT payload_json FROM snapshots
+                    "SELECT payload_json, updated_at_utc FROM snapshots
                      WHERE composite_key = ?1
                      ORDER BY updated_at_utc DESC LIMIT 1",
                     params![composite_key],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?, row.get(1)?)),
                 )
                 .optional()
                 .map_err(|_| AppError::new(ErrorCode::StorageError, "读取本地缓存失败。"))?,
         };
 
-        match payload {
-            Some(json) => {
+        match row_data {
+            Some((json, updated_at_utc)) => {
                 let mut snap: Snapshot = serde_json::from_str(&json).map_err(|_| {
                     AppError::new(ErrorCode::StorageError, "本地缓存格式无法识别。")
                 })?;
@@ -219,7 +222,7 @@ impl Store {
                 }
                 for ev in &mut snap.evidence {
                     if ev.cached_at_utc.is_none() {
-                        ev.cached_at_utc = Some(Utc::now().to_rfc3339());
+                        ev.cached_at_utc = Some(updated_at_utc.clone());
                     }
                 }
                 Ok(Some(snap))
@@ -273,13 +276,8 @@ impl Store {
             let Some(namespace) = DataNamespace::from_db_str(&item.1) else {
                 continue;
             };
-            let source = match item.2.as_str() {
-                "apex_legends_status" => SourceId::ApexLegendsStatus,
-                "veryapex" => SourceId::VeryApex,
-                "apex_ranked" => SourceId::ApexRanked,
-                "sample_fixture" => SourceId::SampleFixture,
-                "manual_import" => SourceId::ManualImport,
-                _ => continue,
+            let Some(source) = SourceId::from_db_str(&item.2) else {
+                continue;
             };
             list.push(CachedSnapshotSummary {
                 composite_key: item.0,
@@ -314,15 +312,15 @@ impl Store {
         mode: DataMode,
         snapshot: &Snapshot,
     ) -> Result<(), AppError> {
-        let settings = self.get_settings()?;
-        if !settings.record_recent_queries {
-            return Ok(());
-        }
-
         let mut conn = self
             .conn
             .lock()
             .map_err(|_| AppError::new(ErrorCode::StorageError, "本地存储锁异常。"))?;
+
+        let settings = read_settings_with_conn(&conn)?;
+        if !settings.record_recent_queries {
+            return Ok(());
+        }
 
         let id = snapshot.player.composite_key(snapshot.namespace);
         let now = Utc::now().to_rfc3339();
@@ -386,81 +384,17 @@ impl Store {
             .conn
             .lock()
             .map_err(|_| AppError::new(ErrorCode::StorageError, "本地存储锁异常。"))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, query, kind_json, mode_json, namespace, source,
-                        profile_key, display_name, rank, current_rp, last_used_utc,
-                        platform, avatar_url
-                 FROM recent_queries
-                 ORDER BY last_used_utc DESC
-                 LIMIT ?1",
-            )
-            .map_err(|_| AppError::new(ErrorCode::StorageError, "读取最近搜索失败。"))?;
-
-        let rows = stmt
-            .query_map(params![MAX_RECENT_QUERIES as i64], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, String>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, Option<i64>>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, String>(11)?,
-                    row.get::<_, Option<String>>(12)?,
-                ))
-            })
-            .map_err(|_| AppError::new(ErrorCode::StorageError, "读取最近搜索列表失败。"))?;
-
-        let mut list = Vec::new();
-        for item in rows.flatten() {
-            let kind: LookupKind = serde_json::from_str(&item.2).unwrap_or(LookupKind::EaName);
-            let mode: DataMode = serde_json::from_str(&item.3).unwrap_or(DataMode::Live);
-            let Some(namespace) = DataNamespace::from_db_str(&item.4) else {
-                continue;
-            };
-            let source = match item.5.as_str() {
-                "apex_legends_status" => SourceId::ApexLegendsStatus,
-                "veryapex" => SourceId::VeryApex,
-                "apex_ranked" => SourceId::ApexRanked,
-                "sample_fixture" => SourceId::SampleFixture,
-                "manual_import" => SourceId::ManualImport,
-                _ => continue,
-            };
-            list.push(RecentQueryEntry {
-                id: item.0,
-                query: item.1,
-                kind,
-                platform: Platform::from_str_loose(&item.11),
-                mode,
-                namespace,
-                source,
-                profile_key: item.6,
-                display_name: item.7,
-                rank: item.8,
-                current_rp: item.9.and_then(|v| u32::try_from(v).ok()),
-                avatar_url: item.12,
-                last_used_utc: item.10,
-            });
-        }
-        Ok(list)
+        list_recent_with_conn(&conn)
     }
 
     pub fn remove_recent(&self, id: &str) -> Result<Vec<RecentQueryEntry>, AppError> {
-        {
-            let conn = self
-                .conn
-                .lock()
-                .map_err(|_| AppError::new(ErrorCode::StorageError, "本地存储锁异常。"))?;
-            conn.execute("DELETE FROM recent_queries WHERE id = ?1", params![id])
-                .map_err(|_| AppError::new(ErrorCode::StorageError, "删除最近记录失败。"))?;
-        }
-        self.list_recent()
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::new(ErrorCode::StorageError, "本地存储锁异常。"))?;
+        conn.execute("DELETE FROM recent_queries WHERE id = ?1", params![id])
+            .map_err(|_| AppError::new(ErrorCode::StorageError, "删除最近记录失败。"))?;
+        list_recent_with_conn(&conn)
     }
 
     pub fn get_settings(&self) -> Result<AppSettings, AppError> {
@@ -468,19 +402,7 @@ impl Store {
             .conn
             .lock()
             .map_err(|_| AppError::new(ErrorCode::StorageError, "本地存储锁异常。"))?;
-        let raw: Option<String> = conn
-            .query_row(
-                "SELECT value_json FROM settings WHERE key = 'app_settings'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|_| AppError::new(ErrorCode::StorageError, "读取应用设置失败。"))?;
-
-        match raw {
-            Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
-            None => Ok(AppSettings::default()),
-        }
+        read_settings_with_conn(&conn)
     }
 
     pub fn update_settings(&self, settings: &AppSettings) -> Result<AppSettings, AppError> {
@@ -829,6 +751,83 @@ impl Store {
     }
 }
 
+fn read_settings_with_conn(conn: &Connection) -> Result<AppSettings, AppError> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value_json FROM settings WHERE key = 'app_settings'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|_| AppError::new(ErrorCode::StorageError, "读取应用设置失败。"))?;
+
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(AppSettings::default()),
+    }
+}
+
+fn list_recent_with_conn(conn: &Connection) -> Result<Vec<RecentQueryEntry>, AppError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, query, kind_json, mode_json, namespace, source,
+                    profile_key, display_name, rank, current_rp, last_used_utc,
+                    platform, avatar_url
+             FROM recent_queries
+             ORDER BY last_used_utc DESC
+             LIMIT ?1",
+        )
+        .map_err(|_| AppError::new(ErrorCode::StorageError, "读取最近搜索失败。"))?;
+
+    let rows = stmt
+        .query_map(params![MAX_RECENT_QUERIES as i64], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, Option<String>>(8)?,
+                row.get::<_, Option<i64>>(9)?,
+                row.get::<_, String>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, Option<String>>(12)?,
+            ))
+        })
+        .map_err(|_| AppError::new(ErrorCode::StorageError, "读取最近搜索列表失败。"))?;
+
+    let mut list = Vec::new();
+    for item in rows.flatten() {
+        let kind: LookupKind = serde_json::from_str(&item.2).unwrap_or(LookupKind::EaName);
+        let mode: DataMode = serde_json::from_str(&item.3).unwrap_or(DataMode::Live);
+        let Some(namespace) = DataNamespace::from_db_str(&item.4) else {
+            continue;
+        };
+        let Some(source) = SourceId::from_db_str(&item.5) else {
+            continue;
+        };
+        list.push(RecentQueryEntry {
+            id: item.0,
+            query: item.1,
+            kind,
+            platform: Platform::from_str_loose(&item.11),
+            mode,
+            namespace,
+            source,
+            profile_key: item.6,
+            display_name: item.7,
+            rank: item.8,
+            current_rp: item.9.and_then(|v| u32::try_from(v).ok()),
+            avatar_url: item.12,
+            last_used_utc: item.10,
+        });
+    }
+    Ok(list)
+}
+
 fn run_migrations(conn: &Connection) -> Result<(), AppError> {
     let current_ver: i32 = conn
         .pragma_query_value(None, "user_version", |row| row.get(0))
@@ -907,7 +906,15 @@ fn run_migrations(conn: &Connection) -> Result<(), AppError> {
              );
              CREATE INDEX IF NOT EXISTS idx_observed_squads_lookup
                 ON observed_squads (platform, player_key_lower, times_seen DESC, last_seen_utc DESC);
-             PRAGMA user_version = 3;
+             CREATE INDEX IF NOT EXISTS idx_snapshots_composite_updated
+                ON snapshots (composite_key, updated_at_utc DESC);
+             CREATE INDEX IF NOT EXISTS idx_snapshots_updated
+                ON snapshots (updated_at_utc DESC);
+             CREATE INDEX IF NOT EXISTS idx_snapshots_namespace
+                ON snapshots (namespace);
+             CREATE INDEX IF NOT EXISTS idx_recent_queries_last_used
+                ON recent_queries (last_used_utc DESC);
+             PRAGMA user_version = 4;
              COMMIT;",
         )
         .map_err(|_| {
@@ -917,7 +924,7 @@ fn run_migrations(conn: &Connection) -> Result<(), AppError> {
                 "数据库结构初始化失败，原文件已保留。",
             )
         })?;
-        ver = 3;
+        ver = 4;
     }
     if ver == 1 {
         conn.execute_batch(
@@ -962,6 +969,29 @@ fn run_migrations(conn: &Connection) -> Result<(), AppError> {
             AppError::new(
                 ErrorCode::StorageError,
                 "数据库结构升级至 v3 失败，原文件已保留。",
+            )
+        })?;
+        ver = 3;
+    }
+    if ver == 3 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE INDEX IF NOT EXISTS idx_snapshots_composite_updated
+                ON snapshots (composite_key, updated_at_utc DESC);
+             CREATE INDEX IF NOT EXISTS idx_snapshots_updated
+                ON snapshots (updated_at_utc DESC);
+             CREATE INDEX IF NOT EXISTS idx_snapshots_namespace
+                ON snapshots (namespace);
+             CREATE INDEX IF NOT EXISTS idx_recent_queries_last_used
+                ON recent_queries (last_used_utc DESC);
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )
+        .map_err(|_| {
+            let _ = conn.execute_batch("ROLLBACK;");
+            AppError::new(
+                ErrorCode::StorageError,
+                "数据库结构升级至 v4 失败，原文件已保留。",
             )
         })?;
     }
@@ -1382,10 +1412,158 @@ mod tests {
             .unwrap()
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
         assert!(store
             .load_observed_teammates(Platform::Pc, &["Anyone".into()], 12)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn migrates_v3_to_v4_creates_indexes_and_stamps_real_cached_at_utc() {
+        use crate::domain::EvidenceItem;
+
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("v3_upgrade.sqlite");
+
+        let mut snap = sample_snapshot("100555", DataNamespace::Live, SourceId::ApexLegendsStatus);
+        snap.evidence.push(EvidenceItem {
+            module: "profile".into(),
+            source: SourceId::ApexLegendsStatus,
+            source_label: "ALS".into(),
+            source_url: None,
+            fetched_at_utc: Some("2026-01-15T12:00:00Z".into()),
+            observed_date_beijing: None,
+            cached_at_utc: None,
+            acquisition: "live_als_api".into(),
+            stale: false,
+        });
+        let payload_json = serde_json::to_string(&snap).unwrap();
+        let historical_ts = "2026-01-15T12:34:56Z";
+        let composite_key = snap.player.composite_key(DataNamespace::Live);
+
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE players (
+                    composite_key TEXT PRIMARY KEY,
+                    namespace TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    profile_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    verified_uid TEXT,
+                    updated_at_utc TEXT NOT NULL
+                 );
+                 CREATE TABLE snapshots (
+                    composite_key TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    profile_key TEXT NOT NULL,
+                    season_key INTEGER NOT NULL,
+                    split_key INTEGER NOT NULL,
+                    schema_version INTEGER NOT NULL,
+                    display_name TEXT NOT NULL,
+                    rank TEXT,
+                    current_rp INTEGER,
+                    card_count INTEGER NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (composite_key, season_key, split_key)
+                 );
+                 CREATE TABLE recent_queries (
+                    id TEXT PRIMARY KEY,
+                    query TEXT NOT NULL,
+                    kind_json TEXT NOT NULL,
+                    platform TEXT NOT NULL,
+                    mode_json TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    profile_key TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    rank TEXT,
+                    current_rp INTEGER,
+                    avatar_url TEXT,
+                    last_used_utc TEXT NOT NULL
+                 );
+                 CREATE TABLE settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                 );
+                 CREATE TABLE observed_squads (
+                    platform TEXT NOT NULL,
+                    player_key_lower TEXT NOT NULL,
+                    teammate_key_lower TEXT NOT NULL,
+                    teammate_name TEXT NOT NULL,
+                    times_seen INTEGER NOT NULL DEFAULT 1,
+                    last_seen_utc TEXT NOT NULL,
+                    last_lobby_key TEXT NOT NULL,
+                    last_map TEXT,
+                    last_rp INTEGER,
+                    last_ladder_pos INTEGER,
+                    last_legend TEXT,
+                    PRIMARY KEY (platform, player_key_lower, teammate_key_lower)
+                 );
+                 CREATE INDEX idx_observed_squads_lookup
+                    ON observed_squads (platform, player_key_lower, times_seen DESC, last_seen_utc DESC);
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (
+                    composite_key, namespace, source, platform, profile_key,
+                    season_key, split_key, schema_version, display_name, rank,
+                    current_rp, card_count, payload_json, updated_at_utc
+                 ) VALUES (?1, 'live', 'apex_legends_status', 'PC', '100555', 31, 2, 2, 'ButtSniffer', '钻石 IV', 12226, 0, ?2, ?3)",
+                params![composite_key, payload_json, historical_ts],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open_file(&db).unwrap();
+        assert!(!store.degraded_in_memory);
+
+        {
+            let conn = store.conn.lock().unwrap();
+            let ver: i32 = conn
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .unwrap();
+            assert_eq!(ver, 4);
+
+            let mut stmt = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")
+                .unwrap();
+            let indexes: HashSet<String> = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .flatten()
+                .collect();
+            for expected in [
+                "idx_snapshots_composite_updated",
+                "idx_snapshots_updated",
+                "idx_snapshots_namespace",
+                "idx_recent_queries_last_used",
+                "idx_observed_squads_lookup",
+            ] {
+                assert!(indexes.contains(expected), "missing index {expected}");
+            }
+        }
+
+        let loaded = store
+            .load_cached(
+                DataNamespace::Live,
+                SourceId::ApexLegendsStatus,
+                Platform::Pc,
+                "100555",
+                Some(31),
+                Some(2),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            loaded.evidence[0].cached_at_utc.as_deref(),
+            Some(historical_ts)
+        );
     }
 }

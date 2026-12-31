@@ -51,35 +51,9 @@ const LEGEND_CLASS_MAP: Record<string, { cls: LegendClass; code: string }> = {
   wattson: { cls: 'controller', code: 'WTS' },
 };
 
-const ZH_TO_EN_LEGEND: Record<string, string> = {
-  变幻: 'alter',
-  艾许: 'ash',
-  弹道: 'ballistic',
-  班加罗尔: 'bangalore',
-  寻血猎犬: 'bloodhound',
-  卡特莉丝: 'catalyst',
-  侵蚀: 'caustic',
-  导线管: 'conduit',
-  密客: 'crypto',
-  暴雷: 'fuse',
-  直布罗陀: 'gibraltar',
-  地平线: 'horizon',
-  命脉: 'lifeline',
-  罗芭: 'loba',
-  疯玛吉: 'mad maggie',
-  幻象: 'mirage',
-  纽卡斯尔: 'newcastle',
-  动力小子: 'octane',
-  探路者: 'pathfinder',
-  兰伯特: 'rampart',
-  亡灵: 'revenant',
-  希尔: 'seer',
-  麻雀: 'sparrow',
-  瓦尔基里: 'valkyrie',
-  万蒂奇: 'vantage',
-  沃特森: 'wattson',
-  恶灵: 'wraith',
-};
+const ZH_TO_EN_LEGEND: Record<string, string> = Object.fromEntries(
+  Object.keys(LEGEND_CLASS_MAP).map((enKey) => [formatLegendName(enKey), enKey]),
+);
 
 export function resolveLegendMeta(raw: string | null | undefined): LegendMeta {
   const trimmed = (raw ?? '').trim();

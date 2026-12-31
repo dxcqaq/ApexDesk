@@ -503,6 +503,8 @@ export interface TestAdapterOptions {
   allRotationsHandler?: (refresh: boolean) => Promise<MapRotationSnapshot[]>;
   rotationHandler?: (mode: RotationMode, refresh: boolean) => Promise<MapRotationSnapshot>;
   chooseSavePngPathHandler?: () => Promise<string | null>;
+  saveApiKeyHandler?: (apiKey: string) => Promise<ApiKeyStatus>;
+  buildShareReportHandler?: (req: ShareReportRequest) => Promise<ShareReport>;
   initialKeyConfigured?: boolean;
   initialRecent?: RecentQueryEntry[];
 }
@@ -970,6 +972,9 @@ export function createTestAdapter(opts: TestAdapterOptions = {}) {
       return { ...keyStatus };
     },
     async saveApiKey(apiKey: string): Promise<ApiKeyStatus> {
+      if (opts.saveApiKeyHandler) {
+        return opts.saveApiKeyHandler(apiKey);
+      }
       const trimmed = apiKey.trim();
       if (trimmed.length < 8) {
         throw {
@@ -1140,6 +1145,9 @@ export function createTestAdapter(opts: TestAdapterOptions = {}) {
       return { degraded_in_memory: false, message: null };
     },
     async buildShareReport(req: ShareReportRequest): Promise<ShareReport> {
+      if (opts.buildShareReportHandler) {
+        return opts.buildShareReportHandler(req);
+      }
       const m = req.window_mode === 'recent5' ? req.snapshot.metrics : req.snapshot.metrics_all;
       const player_label = req.anonymous ? '匿名玩家' : req.snapshot.player.display_name;
       const rank_label = req.snapshot.rank ?? '段位未记录';

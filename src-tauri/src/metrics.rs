@@ -129,17 +129,6 @@ pub fn format_signed_rp(delta: i64) -> String {
     }
 }
 
-pub fn format_duration(seconds: u32) -> String {
-    let h = seconds / 3600;
-    let m = (seconds % 3600) / 60;
-    let s = seconds % 60;
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m:02}:{s:02}")
-    }
-}
-
 /// Generates both plain-text share copy and structured fields for local 1200x675 PNG rendering.
 /// Strictly omits profile_key, verified_uid, teammates, source URLs, device paths, and query times.
 pub fn build_share_report(req: &ShareReportRequest) -> Result<ShareReport, AppError> {

@@ -36,8 +36,13 @@ export function ShareModal({
   }, [defaultAnonymous, open]);
 
   useEffect(() => {
-    if (!open || !snapshot) return;
+    if (!open || !snapshot) {
+      setReport(null);
+      setErrorMsg(null);
+      return;
+    }
     let cancelled = false;
+    setReport(null);
     setErrorMsg(null);
     api
       .buildShareReport({ snapshot, anonymous, window_mode: windowMode })
@@ -57,10 +62,10 @@ export function ShareModal({
   }, [open, snapshot, anonymous, windowMode, api]);
 
   useEffect(() => {
-    if (report && canvasRef.current) {
+    if (open && report && canvasRef.current) {
       drawShareCardCanvas(canvasRef.current, report);
     }
-  }, [report]);
+  }, [open, report]);
 
   useEffect(() => {
     if (!open) return;

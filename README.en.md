@@ -17,7 +17,7 @@
   <img src="https://img.shields.io/badge/Version-0.5.0-e63946?style=flat-square" alt="Version 0.5.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078d4?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20React-111319?style=flat-square" alt="Rust + Tauri 2 + React" />
-  <img src="https://img.shields.io/badge/Tests-32%20FE%20%2B%2033%20Rust%20Passing-34d399?style=flat-square" alt="Tests Passing" />
+  <img src="https://img.shields.io/badge/Tests-36%20FE%20%2B%2045%20Rust%20Passing-34d399?style=flat-square" alt="Tests Passing" />
 </p>
 
 </div>
@@ -89,7 +89,7 @@ ApexDesk never ships a shared key and never transmits your key to any third part
 
 - **Strict Credential Isolation**: Personal API keys live solely in `%APPDATA%\com.dxcqaq.apexdesk\als-api.key` (with automatic Windows UTF-8 BOM stripping). Only a masked suffix (`••••••••xxxx`) is ever returned to the UI. Rust's HTTP guard enforces that the `Authorization` header is **only** attached when targeting `https://api.mozambiquehe.re`, with built-in 550ms rate pacing and automatic redaction of 24+ hex tokens, cookies, and file paths in error messages.
 - **Hardened CSP & Allowlisted Navigation**: Tauri CSP restricts image origins to verified official CDNs; external links are validated against a strict Rust allowlist to prevent URL injection.
-- **Resilient Local Storage**: SQLite (`%APPDATA%\com.dxcqaq.apexdesk\apexdesk.sqlite`) runs transactional migrations (v1 → v2 → v3) and automatically falls back to read-safe in-memory mode if a database file is unreadable or from a newer schema, preserving the original file intact.
+- **Resilient Local Storage**: SQLite (`%APPDATA%\com.dxcqaq.apexdesk\apexdesk.sqlite`) runs transactional migrations (v1 → v4) with WAL mode, `busy_timeout`, and full query indexes, automatically falling back to read-safe in-memory mode if a database file is unreadable or from a newer schema.
 - **Clean Git Hygiene**: [.gitignore](.gitignore) blocks `.env`, `*.key`, `*.sqlite`, `*.exe`, `*.msi`, `/dist/`, and `/src-tauri/target/`.
 
 ---
@@ -136,12 +136,12 @@ npm ci
 # 2. Verify regression fixtures
 node scripts/verify-samples.mjs
 
-# 3. Frontend typecheck, tests (32 tests) & production build
+# 3. Frontend typecheck, tests (36 tests) & production build
 npm run typecheck
 npm test
 npm run build
 
-# 4. Rust formatting, strict Clippy (0 warnings) & unit tests (33 tests)
+# 4. Rust formatting, strict Clippy (0 warnings) & unit tests (45 tests)
 cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml

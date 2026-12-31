@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use chrono::{DateTime, TimeZone, Utc};
 use scraper::{ElementRef, Html, Selector};
 
@@ -7,11 +9,33 @@ use crate::providers::{is_verification_interstitial, HttpTransport};
 
 pub const ALS_CURRENT_MAP_URL: &str = "https://apexlegendsstatus.com/current-map";
 
-pub async fn fetch_map_rotation(
-    transport: &dyn HttpTransport,
-    mode: RotationMode,
-    now_utc: DateTime<Utc>,
-) -> Result<MapRotationSnapshot, AppError> {
+struct MapSelectors {
+    card: Selector,
+    container_ranked: Selector,
+    container_pubs: Selector,
+    container_ltm: Selector,
+    container_wildcard: Selector,
+    h2: Selector,
+    timer: Selector,
+    next_map: Selector,
+}
+
+static MAP_SELECTORS: OnceLock<MapSelectors> = OnceLock::new();
+
+fn selectors() -> &'static MapSelectors {
+    MAP_SELECTORS.get_or_init(|| MapSelectors {
+        card: Selector::parse(".curmap-overview-card").unwrap(),
+        container_ranked: Selector::parse(".container.brranked").unwrap(),
+        container_pubs: Selector::parse(".container.sdcat").unwrap(),
+        container_ltm: Selector::parse(".container.mixtape").unwrap(),
+        container_wildcard: Selector::parse(".container.wildcard").unwrap(),
+        h2: Selector::parse("h2").unwrap(),
+        timer: Selector::parse("[data-start][data-end]").unwrap(),
+        next_map: Selector::parse(".curmap-next-maps .curmap-next-map h4").unwrap(),
+    })
+}
+
+async fn fetch_current_map_html(transport: &dyn HttpTransport) -> Result<String, AppError> {
     let resp = transport.get(ALS_CURRENT_MAP_URL).await?;
     if resp.status == 429 {
         return Err(AppError::rate_limited(
@@ -31,7 +55,37 @@ pub async fn fetch_map_rotation(
             format!("地图来源返回异常状态（HTTP {}）。", resp.status),
         ));
     }
-    Ok(parse_als_current_map_html(&resp.body, mode, now_utc))
+    Ok(resp.body)
+}
+
+pub async fn fetch_map_rotation(
+    transport: &dyn HttpTransport,
+    mode: RotationMode,
+    now_utc: DateTime<Utc>,
+) -> Result<MapRotationSnapshot, AppError> {
+    let body = fetch_current_map_html(transport).await?;
+    Ok(parse_als_current_map_html(&body, mode, now_utc))
+}
+
+/// Fetches ALS `/current-map` ONCE and parses both BR Ranked and BR Pubs from a single DOM tree.
+pub async fn fetch_all_rotations_html(
+    transport: &dyn HttpTransport,
+    now_utc: DateTime<Utc>,
+) -> Result<Vec<MapRotationSnapshot>, AppError> {
+    let body = fetch_current_map_html(transport).await?;
+    Ok(parse_als_all_rotations_html(&body, now_utc))
+}
+
+pub fn parse_als_all_rotations_html(
+    html: &str,
+    now_utc: DateTime<Utc>,
+) -> Vec<MapRotationSnapshot> {
+    let fetched_at_utc = now_utc.to_rfc3339();
+    let doc = Html::parse_document(html);
+    vec![
+        parse_mode_from_doc(&doc, RotationMode::BrRanked, now_utc, &fetched_at_utc),
+        parse_mode_from_doc(&doc, RotationMode::BrPubs, now_utc, &fetched_at_utc),
+    ]
 }
 
 /// Parses ALS `/current-map` HTML with strict mode isolation:
@@ -43,11 +97,19 @@ pub fn parse_als_current_map_html(
 ) -> MapRotationSnapshot {
     let fetched_at_utc = now_utc.to_rfc3339();
     let doc = Html::parse_document(html);
-    let card_sel = Selector::parse(".curmap-overview-card").unwrap();
+    parse_mode_from_doc(&doc, mode, now_utc, &fetched_at_utc)
+}
 
+fn parse_mode_from_doc(
+    doc: &Html,
+    mode: RotationMode,
+    now_utc: DateTime<Utc>,
+    fetched_at_utc: &str,
+) -> MapRotationSnapshot {
+    let sel = selectors();
     let matched_card = doc
-        .select(&card_sel)
-        .find(|card| card_matches_mode(*card, mode));
+        .select(&sel.card)
+        .find(|card| card_matches_mode(*card, mode, sel));
 
     let Some(card) = matched_card else {
         return MapRotationSnapshot {
@@ -63,7 +125,7 @@ pub fn parse_als_current_map_html(
             source: SourceId::ApexLegendsStatus,
             source_label: "Apex Legends Status".into(),
             source_url: ALS_CURRENT_MAP_URL.into(),
-            fetched_at_utc,
+            fetched_at_utc: fetched_at_utc.to_string(),
             stale: false,
             message: Some(format!(
                 "来源页面未提供 {} 轮换数据，不跨模式复用其他队列地图。",
@@ -72,24 +134,21 @@ pub fn parse_als_current_map_html(
         };
     };
 
-    let container_selector = match mode {
-        RotationMode::BrRanked => ".container.brranked",
-        RotationMode::BrPubs => ".container.sdcat",
-        RotationMode::Ltm => ".container.mixtape",
-        RotationMode::Wildcard => ".container.wildcard",
+    let cont_sel = match mode {
+        RotationMode::BrRanked => &sel.container_ranked,
+        RotationMode::BrPubs => &sel.container_pubs,
+        RotationMode::Ltm => &sel.container_ltm,
+        RotationMode::Wildcard => &sel.container_wildcard,
     };
-    let cont_sel = Selector::parse(container_selector).unwrap();
-    let container = card.select(&cont_sel).next();
+    let container = card.select(cont_sel).next();
 
-    let h2_sel = Selector::parse("h2").unwrap();
     let current_map = container
-        .and_then(|c| c.select(&h2_sel).next())
+        .and_then(|c| c.select(&sel.h2).next())
         .map(|el| el.text().collect::<String>().trim().to_string())
         .filter(|s| !s.is_empty());
 
     // Extract explicit UTC Unix timestamps from data-start / data-end (preferred) or data-tz
-    let timer_sel = Selector::parse("[data-start][data-end]").unwrap();
-    let (start_ts, end_ts) = if let Some(t_el) = card.select(&timer_sel).next() {
+    let (start_ts, end_ts) = if let Some(t_el) = card.select(&sel.timer).next() {
         let s = t_el
             .value()
             .attr("data-start")
@@ -106,9 +165,8 @@ pub fn parse_als_current_map_html(
     let start_dt = start_ts.and_then(|s| Utc.timestamp_opt(s, 0).single());
     let end_dt = end_ts.and_then(|e| Utc.timestamp_opt(e, 0).single());
 
-    let next_sel = Selector::parse(".curmap-next-maps .curmap-next-map h4").unwrap();
     let next_map = card
-        .select(&next_sel)
+        .select(&sel.next_map)
         .next()
         .map(|el| el.text().collect::<String>().trim().to_string())
         .filter(|s| !s.is_empty());
@@ -145,17 +203,16 @@ pub fn parse_als_current_map_html(
         source: SourceId::ApexLegendsStatus,
         source_label: "Apex Legends Status".into(),
         source_url: ALS_CURRENT_MAP_URL.into(),
-        fetched_at_utc,
+        fetched_at_utc: fetched_at_utc.to_string(),
         stale,
         message,
     }
 }
 
-fn card_matches_mode(card: ElementRef<'_>, mode: RotationMode) -> bool {
+fn card_matches_mode(card: ElementRef<'_>, mode: RotationMode, sel: &MapSelectors) -> bool {
     let onclick = card.value().attr("onclick").unwrap_or_default();
-    let h2_sel = Selector::parse("h2").unwrap();
     let heading = card
-        .select(&h2_sel)
+        .select(&sel.h2)
         .next()
         .map(|el| el.text().collect::<String>().trim().to_ascii_lowercase())
         .unwrap_or_default();
@@ -243,5 +300,13 @@ mod tests {
         assert_eq!(pubs_no_tz.current_map.as_deref(), Some("Olympus"));
         assert_eq!(pubs_no_tz.end_utc, None);
         assert!(pubs_no_tz.message.is_some());
+
+        // Single-parse helper returns both BR Ranked and BR Pubs
+        let both = parse_als_all_rotations_html(SYNTHETIC_MAP_HTML, now_active);
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].mode, RotationMode::BrRanked);
+        assert_eq!(both[0].current_map.as_deref(), Some("World's Edge"));
+        assert_eq!(both[1].mode, RotationMode::BrPubs);
+        assert_eq!(both[1].current_map.as_deref(), Some("Storm Point"));
     }
 }

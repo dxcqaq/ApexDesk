@@ -3,7 +3,14 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 
 import { App } from '../App';
-import type { MapRotationSnapshot, RecentQueryEntry, Snapshot } from '../api/types';
+import type {
+  AppError,
+  LeaderboardPage,
+  MapRotationSnapshot,
+  RecentQueryEntry,
+  ShareReport,
+  Snapshot,
+} from '../api/types';
 import { buildMockLiveSnapshot, createTestAdapter } from './testAdapter';
 
 describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & editorial UI acceptance suite', () => {
@@ -49,8 +56,11 @@ describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & edito
     await user.type(input, 'Teammate');
 
     const listbox = await screen.findByRole('listbox', { name: '玩家搜索建议' });
-    expect(within(listbox).getByText('TeammateAlpha')).toBeInTheDocument();
-    expect(within(listbox).getByText('TeammateBeta')).toBeInTheDocument();
+    const alphaOpt = within(listbox).getByRole('option', { name: /TeammateAlpha/ });
+    expect(alphaOpt).toBeInTheDocument();
+    expect(alphaOpt.querySelector('mark.search-hl')?.textContent).toBe('Teammate');
+    expect(within(alphaOpt).getByText(/Apex 猎杀者/)).toBeInTheDocument();
+    expect(within(listbox).getByRole('option', { name: /TeammateBeta/ })).toBeInTheDocument();
 
     // Escape closes the dropdown cleanly
     await user.keyboard('{Escape}');
@@ -349,7 +359,7 @@ describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & edito
     render(<App api={harness.api} />);
 
     await user.click(await screen.findByRole('button', { name: /粘贴补录个人排位/ }));
-    await user.type(screen.getByPlaceholderText(/例如 Drpepper-oishii/), 'ManualPlayer');
+    await user.type(screen.getByPlaceholderText(/例如 ApexPlayer/), 'ManualPlayer');
     await user.type(
       screen.getByPlaceholderText(/Bangalore/),
       'Bangalore\nLasted 20m 48s\nBR▲349\n12,264 RP\nKills\n3\nDamage\n1,481',
@@ -364,7 +374,7 @@ describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & edito
 
     // Reopen and confirm
     await user.click(screen.getByRole('button', { name: /粘贴补录个人排位/ }));
-    await user.type(screen.getByPlaceholderText(/例如 Drpepper-oishii/), 'ManualPlayer');
+    await user.type(screen.getByPlaceholderText(/例如 ApexPlayer/), 'ManualPlayer');
     await user.type(
       screen.getByPlaceholderText(/Bangalore/),
       'Bangalore\nLasted 20m 48s\nBR▲349\n12,264 RP\nKills\n3\nDamage\n1,481',
@@ -528,10 +538,10 @@ describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & edito
     expect(within(pubsCard).getByText('来源未提供下一张地图')).toBeInTheDocument();
 
     expect(within(ltmCard).getByText(/诸王峡谷/)).toBeInTheDocument();
-    expect(within(ltmCard).getByText('Control')).toBeInTheDocument();
+    expect(within(ltmCard).getByText('控制模式')).toBeInTheDocument();
 
     expect(within(wildcardCard).getByText(/残月/)).toBeInTheDocument();
-    expect(within(wildcardCard).getByText('Wildcard')).toBeInTheDocument();
+    expect(within(wildcardCard).getByText('百变模式')).toBeInTheDocument();
 
     // Live EA / Apex Server Status panel
     const serverPanel = screen.getByLabelText('EA / Apex 实时服务器状态');
@@ -616,5 +626,221 @@ describe('ApexDesk v0.5.0 online esports, API guide, observed squadmates & edito
     expect(within(partyCard).getAllByText(/78%/).length).toBeGreaterThan(0);
     expect(partyCard.textContent).not.toContain('of 58');
     expect(partyCard.textContent).not.toContain('((');
+  });
+
+  it('RankEmblem renders official Apex Predator PNG URL on the Dashboard Predator card', async () => {
+    const { api } = createTestAdapter();
+    render(<App api={api} />);
+
+    const predCard = await screen.findByLabelText('PC 猎杀者实时门槛');
+    expect(await within(predCard).findByText('18,987 RP')).toBeInTheDocument();
+
+    const emblemImg = predCard.querySelector<HTMLImageElement>(
+      'img[src="https://api.mozambiquehe.re/assets/ranks/apexpredator1.png"]',
+    );
+    expect(emblemImg).toBeInTheDocument();
+    expect(emblemImg).toHaveAttribute(
+      'src',
+      'https://api.mozambiquehe.re/assets/ranks/apexpredator1.png',
+    );
+  });
+
+  it('LeaderboardView rapid platform switch race condition: slow PC response resolving after PS4 must not overwrite PS4', async () => {
+    const user = userEvent.setup();
+    let captureLeaderboard = false;
+    let resolveSlowPc!: (page: LeaderboardPage) => void;
+    let resolveFastPs4!: (page: LeaderboardPage) => void;
+
+    const { api } = createTestAdapter({
+      leaderboardHandler: (platform, page) => {
+        if (!captureLeaderboard) {
+          return Promise.resolve({
+            platform,
+            page,
+            entries: [],
+            pred_cap_rp: 18_987,
+            fetched_at_utc: '2026-12-31T09:50:00Z',
+            source_label: 'ApexRanked 实时猎杀榜',
+            source_url: 'https://apexranked.com/?platform=PC&page=1',
+          });
+        }
+        return new Promise<LeaderboardPage>((resolve) => {
+          if (platform === 'PC') {
+            resolveSlowPc = resolve;
+          } else {
+            resolveFastPs4 = resolve;
+          }
+        });
+      },
+    });
+
+    render(<App api={api} />);
+    expect(await screen.findByText('18,987 RP')).toBeInTheDocument();
+
+    captureLeaderboard = true;
+    await user.click(screen.getByRole('button', { name: '猎杀排行榜' }));
+
+    // Rapidly switch to PlayStation while PC leaderboard request is still pending
+    await user.click(screen.getByRole('button', { name: 'PlayStation' }));
+
+    // Fast PS4 response resolves first
+    resolveFastPs4({
+      platform: 'PS4',
+      page: 1,
+      pred_cap_rp: 16_420,
+      fetched_at_utc: '2026-12-31T09:50:00Z',
+      source_label: 'ApexRanked 实时猎杀榜',
+      source_url: 'https://apexranked.com/?platform=PS4&page=1',
+      entries: [
+        {
+          rank: 1,
+          display_name: 'PS4PredKing',
+          profile_slug: 'ps4-predking',
+          platform: 'PS4',
+          tier: 'Apex Predator',
+          rp: 55_120,
+          delta_24h: 980,
+          last_match_delta: 210,
+          legend: 'Horizon',
+          avatar_url: null,
+          party: 'TRIO',
+          presence: 'In match 6m',
+          presence_state: 'in_match',
+        },
+      ],
+    });
+
+    expect(await screen.findByText('PS4PredKing')).toBeInTheDocument();
+    expect(screen.getByText('16,420 RP')).toBeInTheDocument();
+
+    // Slow PC response resolves afterward — MUST NOT overwrite PS4 view
+    resolveSlowPc({
+      platform: 'PC',
+      page: 1,
+      pred_cap_rp: 19_999,
+      fetched_at_utc: '2026-12-31T09:50:00Z',
+      source_label: 'ApexRanked 实时猎杀榜',
+      source_url: 'https://apexranked.com/?platform=PC&page=1',
+      entries: [
+        {
+          rank: 1,
+          display_name: 'StalePcPred',
+          profile_slug: 'pc-stalepcpred',
+          platform: 'PC',
+          tier: 'Apex Predator',
+          rp: 71_000,
+          delta_24h: 500,
+          last_match_delta: 120,
+          legend: 'Ash',
+          avatar_url: null,
+          party: 'TRIO',
+          presence: 'Offline',
+          presence_state: 'offline',
+        },
+      ],
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText('PS4PredKing')).toBeInTheDocument();
+      expect(screen.queryByText('StalePcPred')).not.toBeInTheDocument();
+      expect(screen.queryByText('19,999 RP')).not.toBeInTheDocument();
+    });
+  });
+
+  it('ShareModal closes and re-opens cleanly without stale report flash across players', async () => {
+    const user = userEvent.setup();
+    let deferReport = false;
+    let resolveDeferredReport!: (report: ShareReport) => void;
+
+    const makeReport = (rankLabel: string): ShareReport => ({
+      text: `匿名玩家 · ${rankLabel} ｜最近 2 条排位 +225 RP ｜最高伤害 1,481 ｜伤害覆盖 1/2 ｜公开来源记录`,
+      player_label: '匿名玩家',
+      rank_label: rankLabel,
+      window_label: '最近 2 条排位',
+      net_rp_label: '+225 RP',
+      max_damage_label: '1,481',
+      avg_damage_label: '1,481',
+      damage_coverage_label: '1/2',
+      kills_label: '4',
+      origin_badge: '公开来源记录',
+      disclaimer: '仅统计已记录排位，未含账号编号、队友与查询时间',
+    });
+
+    const { api } = createTestAdapter({
+      buildShareReportHandler: (req) => {
+        const report = makeReport(req.snapshot.rank ?? '段位未记录');
+        if (!deferReport) {
+          return Promise.resolve(report);
+        }
+        return new Promise<ShareReport>((resolve) => {
+          resolveDeferredReport = resolve;
+        });
+      },
+    });
+
+    render(<App api={api} />);
+
+    // Open Player A and ShareModal
+    await user.click(await screen.findByRole('button', { name: /DCG_ShaoChieh/ }));
+    await user.click(await screen.findByRole('button', { name: '战报预览' }));
+    const previewA = await screen.findByTestId('share-text-preview');
+    expect(previewA.textContent).toContain('Apex 猎杀者 #4');
+    expect(screen.getByLabelText('1200×675 战报图片预览')).toBeInTheDocument();
+
+    // Close ShareModal
+    await user.click(screen.getByRole('button', { name: '关闭 (Esc)' }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: '个人战报预览' })).not.toBeInTheDocument();
+    });
+
+    // Switch to Player B and re-open ShareModal while Player B's report is still pending
+    const squadBanner = screen.getByLabelText('当前实时车队与排位对局');
+    await user.click(within(squadBanner).getByRole('button', { name: /TeammateAlpha/ }));
+    expect(await screen.findByRole('heading', { name: 'TeammateAlpha' })).toBeInTheDocument();
+
+    deferReport = true;
+    await user.click(screen.getByRole('button', { name: '战报预览' }));
+
+    // Modal is open, but Player A's stale report MUST NOT flash while Player B's report is pending
+    const dialog = await screen.findByRole('dialog', { name: '个人战报预览' });
+    expect(within(dialog).queryByTestId('share-text-preview')).not.toBeInTheDocument();
+    expect(dialog.textContent).not.toContain('Apex 猎杀者 #4');
+
+    // Resolve Player B's report -> renders cleanly with fresh canvas
+    resolveDeferredReport(makeReport('Apex 猎杀者 #18'));
+    const previewB = await within(dialog).findByTestId('share-text-preview');
+    expect(previewB.textContent).toContain('Apex 猎杀者 #18');
+    expect(previewB.textContent).not.toContain('Apex 猎杀者 #4');
+    expect(within(dialog).getByLabelText('1200×675 战报图片预览')).toBeInTheDocument();
+  });
+
+  it('SettingsView preserves API key input when saveApiKey rejects with an error', async () => {
+    const user = userEvent.setup();
+    const syntheticKey = 'synthetic_rejected_key_5566';
+
+    const { api } = createTestAdapter({
+      initialKeyConfigured: false,
+      saveApiKeyHandler: async () => {
+        throw {
+          code: 'storage_error',
+          message: '无法写入本机密钥文件',
+          retry_after_s: null,
+          candidates: [],
+          cached_fallback: null,
+        } satisfies AppError;
+      },
+    });
+
+    render(<App api={api} />);
+
+    await user.click(screen.getByRole('button', { name: '设置' }));
+    const keyInput = screen.getByLabelText('输入 ALS API Key') as HTMLInputElement;
+    await user.type(keyInput, syntheticKey);
+    await user.click(screen.getByRole('button', { name: '保存至本机' }));
+
+    // Error toast shown, key status remains unconfigured, and typed input is preserved
+    expect(await screen.findByText('无法写入本机密钥文件')).toBeInTheDocument();
+    expect(keyInput.value).toBe(syntheticKey);
+    expect(screen.getByText('未配置')).toBeInTheDocument();
   });
 });

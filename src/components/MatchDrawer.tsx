@@ -34,6 +34,19 @@ function originLabel(origin: RankedCard['origin']): string {
   }
 }
 
+function evidenceOriginLabel(origin: string): string {
+  switch (origin.trim().toLowerCase()) {
+    case 'manual_import':
+      return '手动导入';
+    case 'live_apex_ranked':
+      return 'ApexRanked 实时记录';
+    case 'live_als':
+      return 'ALS 在线记录';
+    default:
+      return origin;
+  }
+}
+
 export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
   useEffect(() => {
     if (!card) return;
@@ -117,10 +130,7 @@ export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
         </div>
 
         {/* Hairline 2-Cell RP Summary Strip */}
-        <div
-          className="kpi-strip"
-          style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))' }}
-        >
+        <div className="kpi-strip cols-2">
           <div className="kpi-cell">
             <div className="kpi-label">本局 RP 分差</div>
             <div style={{ marginTop: 6 }}>
@@ -235,7 +245,7 @@ export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
                       <li key={`${m.display_name}-${i}`}>
                         {m.display_name}
                         {m.verified_uid ? `（UID: ${m.verified_uid}）` : '（UID 未记录）'} · 证据：
-                        {m.evidence_origin}
+                        {evidenceOriginLabel(m.evidence_origin)}
                       </li>
                     ))}
                   </ul>

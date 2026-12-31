@@ -1,15 +1,55 @@
+use std::sync::OnceLock;
+
 use chrono::Utc;
 use scraper::{ElementRef, Html, Selector};
 use serde::Deserialize;
 
 use crate::domain::{
-    encode_path_segment, CardOrigin, DataNamespace, EquippedTracker, EvidenceItem, History,
-    HistoryUnavailableReason, LookupKind, LookupRequest, Platform, PlayerRef, RankedCard, Snapshot,
-    SourceId, SquadStatus, Teammates, WeaponDamageNote, SCHEMA_VERSION,
+    encode_path_segment, format_rank_zh, CardOrigin, DataNamespace, EquippedTracker, EvidenceItem,
+    History, HistoryUnavailableReason, LookupKind, LookupRequest, Platform, PlayerRef, RankedCard,
+    Snapshot, SourceId, SquadStatus, Teammates, WeaponDamageNote, SCHEMA_VERSION,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
-use crate::providers::{is_verification_interstitial, HttpResponse, HttpTransport};
+use crate::providers::{is_verification_interstitial_lower, HttpResponse, HttpTransport};
+
+struct AlsSelectors {
+    profile_script: Selector,
+    sb_stat_info: Selector,
+    sb_stat_label: Selector,
+    sb_stat_value: Selector,
+    sb_stat_prestige: Selector,
+    selected_stat: Selector,
+    stat_label: Selector,
+    amount_total: Selector,
+    meta_desc: Selector,
+    mmv2_data: Selector,
+    loading_indicator: Selector,
+    mh_game: Selector,
+    mh_legend: Selector,
+    squad_data: Selector,
+}
+
+static ALS_SELECTORS: OnceLock<AlsSelectors> = OnceLock::new();
+
+fn selectors() -> &'static AlsSelectors {
+    ALS_SELECTORS.get_or_init(|| AlsSelectors {
+        profile_script: Selector::parse("script#alsRecentProfile").unwrap(),
+        sb_stat_info: Selector::parse(".v2-sb-stat__info").unwrap(),
+        sb_stat_label: Selector::parse(".v2-sb-stat__label").unwrap(),
+        sb_stat_value: Selector::parse(".v2-sb-stat__value").unwrap(),
+        sb_stat_prestige: Selector::parse(".v2-sb-stat__pill--prestige").unwrap(),
+        selected_stat: Selector::parse(".v2-selected .v2-stat").unwrap(),
+        stat_label: Selector::parse(".v2-stat__label").unwrap(),
+        amount_total: Selector::parse(".amount__total").unwrap(),
+        meta_desc: Selector::parse("meta[name='description']").unwrap(),
+        mmv2_data: Selector::parse("#MMv2Data").unwrap(),
+        loading_indicator: Selector::parse(".loading-indicator").unwrap(),
+        mh_game: Selector::parse(".v2-mh-session .v2-mh-session__game").unwrap(),
+        mh_legend: Selector::parse(".v2-mh-game__legend, .legend-name").unwrap(),
+        squad_data: Selector::parse("#squadData").unwrap(),
+    })
+}
 
 #[derive(Debug, Deserialize)]
 struct AlsRecentProfileJson {
@@ -81,9 +121,10 @@ pub fn parse_als_http_response(
             ));
         }
         404 => {
-            return Err(AppError::not_found(
-                "未在 Apex Legends Status 找到该 PC 玩家，请核对编号、平台或资料可见性。",
-            ));
+            return Err(AppError::not_found(format!(
+                "未在 Apex Legends Status 找到该 {} 玩家，请核对编号、平台或资料可见性。",
+                req.platform.as_str()
+            )));
         }
         s if s >= 500 => {
             return Err(AppError::new(
@@ -92,13 +133,6 @@ pub fn parse_als_http_response(
             ));
         }
         _ => {}
-    }
-
-    if is_verification_interstitial(&resp.body) {
-        return Err(AppError::new(
-            ErrorCode::VerificationRequired,
-            "Apex Legends Status 返回人机验证页面，程序不会绕过验证；请打开原站查看或使用手动粘贴导入。",
-        ));
     }
 
     parse_als_html(&resp.body, req, source_url, fetched_at_utc)
@@ -110,14 +144,14 @@ pub fn parse_als_html(
     source_url: &str,
     fetched_at_utc: &str,
 ) -> Result<Snapshot, AppError> {
-    if is_verification_interstitial(html) {
+    let lower = html.to_ascii_lowercase();
+    if is_verification_interstitial_lower(&lower) {
         return Err(AppError::new(
             ErrorCode::VerificationRequired,
-            "来源返回安全验证页，已停止请求；请打开原站查看或手动导入。",
+            "Apex Legends Status 返回人机验证页面，程序不会绕过验证；请打开原站查看或使用手动粘贴导入。",
         ));
     }
 
-    let lower = html.to_ascii_lowercase();
     if lower.contains("player not found") || lower.contains("could not find this player") {
         return Err(AppError::not_found(
             "来源明确提示未找到该玩家，请核对 EA ID、数字编号或平台。",
@@ -130,9 +164,9 @@ pub fn parse_als_html(
         ));
     }
 
+    let sel = selectors();
     let doc = Html::parse_document(html);
-    let profile_script_sel = Selector::parse("script#alsRecentProfile").unwrap();
-    let Some(script_el) = doc.select(&profile_script_sel).next() else {
+    let Some(script_el) = doc.select(&sel.profile_script).next() else {
         // Distinguish HTML shell (JS-hydrated) from not_found!
         let shell_msg = match req.kind {
             LookupKind::EaName => {
@@ -154,16 +188,16 @@ pub fn parse_als_html(
             )
         })?;
 
-    if !parsed_profile.p.eq_ignore_ascii_case("PC") {
-        return Err(AppError::invalid_input(format!(
-            "该档案平台为 {}，首版仅支持 PC 正常排位查询。",
-            parsed_profile.p
-        )));
-    }
+    let resolved_platform = if parsed_profile.p.trim().is_empty() {
+        req.platform
+    } else {
+        Platform::from_str_loose(&parsed_profile.p)
+    };
+    let plat_str = resolved_platform.as_str();
 
-    let rank = format_als_rank(&parsed_profile.r, parsed_profile.d, parsed_profile.x);
-    let current_rp = extract_br_rank_rp(&doc).or_else(|| extract_rp_from_meta(&doc));
-    let (account_level, prestige_level) = extract_account_level(&doc);
+    let rank = format_rank_zh(&parsed_profile.r, parsed_profile.d, parsed_profile.x);
+    let (sidebar_rp, account_level, prestige_level) = extract_sidebar_stats(&doc);
+    let current_rp = sidebar_rp.or_else(|| extract_rp_from_meta(&doc));
     let equipped_trackers = extract_equipped_trackers(&doc);
     let current_legend = if parsed_profile.l.trim().is_empty() {
         None
@@ -190,9 +224,11 @@ pub fn parse_als_html(
     }
 
     let profile_key = parsed_profile.u.trim().to_string();
-    let history_url =
-        format!("https://apexlegendsstatus.com/profile/uid/PC/{profile_key}#S-match-history");
-    let squad_url = format!("https://apexlegendsstatus.com/profile/uid/PC/{profile_key}#S-squad");
+    let history_url = format!(
+        "https://apexlegendsstatus.com/profile/uid/{plat_str}/{profile_key}#S-match-history"
+    );
+    let squad_url =
+        format!("https://apexlegendsstatus.com/profile/uid/{plat_str}/{profile_key}#S-squad");
 
     let evidence = vec![
         EvidenceItem {
@@ -240,7 +276,7 @@ pub fn parse_als_html(
         namespace: DataNamespace::Live,
         player: PlayerRef {
             source: SourceId::ApexLegendsStatus,
-            platform: Platform::Pc,
+            platform: resolved_platform,
             profile_key,
             display_name: parsed_profile.n.trim().to_string(),
             // ALS profile_key is NOT automatically a verified EA UID unless cross-checked.
@@ -288,108 +324,55 @@ pub fn parse_als_html(
     })
 }
 
-fn format_als_rank(rank_name: &str, div: i32, ladder_pos: i32) -> Option<String> {
-    let trimmed = rank_name.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let roman = match div {
-        1 => "I",
-        2 => "II",
-        3 => "III",
-        4 => "IV",
-        _ => "",
-    };
-    let zh = match trimmed.to_ascii_lowercase().as_str() {
-        "rookie" => "菜鸟",
-        "bronze" => "青铜",
-        "silver" => "白银",
-        "gold" => "黄金",
-        "platinum" => "白金",
-        "diamond" => "钻石",
-        "master" => return Some("大师".into()),
-        "apex predator" => {
-            if ladder_pos > 0 {
-                return Some(format!("Apex 猎杀者 #{ladder_pos}"));
-            }
-            return Some("Apex 猎杀者".into());
-        }
-        "unranked" | "no game this split" => return Some("未定级".into()),
-        _ => return Some(trimmed.to_string()),
-    };
-    if roman.is_empty() {
-        Some(zh.to_string())
-    } else {
-        Some(format!("{zh} {roman}"))
-    }
-}
+fn extract_sidebar_stats(doc: &Html) -> (Option<u32>, Option<u32>, Option<u32>) {
+    let sel = selectors();
+    let mut br_rank_rp = None;
+    let mut account_level = None;
+    let mut prestige_level = None;
 
-fn extract_br_rank_rp(doc: &Html) -> Option<u32> {
-    let stat_sel = Selector::parse(".v2-sb-stat__info").unwrap();
-    let label_sel = Selector::parse(".v2-sb-stat__label").unwrap();
-    let val_sel = Selector::parse(".v2-sb-stat__value").unwrap();
-
-    for info in doc.select(&stat_sel) {
+    for info in doc.select(&sel.sb_stat_info) {
         let label_text: String = info
-            .select(&label_sel)
+            .select(&sel.sb_stat_label)
             .next()
             .map(|el| el.text().collect())
             .unwrap_or_default();
-        if label_text.trim().eq_ignore_ascii_case("BR Rank") {
-            if let Some(val_el) = info.select(&val_sel).next() {
+        let trimmed = label_text.trim();
+        if br_rank_rp.is_none() && trimmed.eq_ignore_ascii_case("BR Rank") {
+            if let Some(val_el) = info.select(&sel.sb_stat_value).next() {
                 let raw: String = val_el.text().collect();
-                if let Some(n) = parse_leading_number(&raw) {
-                    return Some(n);
-                }
+                br_rank_rp = parse_leading_number(&raw);
             }
-        }
-    }
-    None
-}
-
-fn extract_account_level(doc: &Html) -> (Option<u32>, Option<u32>) {
-    let stat_sel = Selector::parse(".v2-sb-stat__info").unwrap();
-    let label_sel = Selector::parse(".v2-sb-stat__label").unwrap();
-    let val_sel = Selector::parse(".v2-sb-stat__value").unwrap();
-    let pill_sel = Selector::parse(".v2-sb-stat__pill--prestige").unwrap();
-
-    for info in doc.select(&stat_sel) {
-        let label_text: String = info
-            .select(&label_sel)
-            .next()
-            .map(|el| el.text().collect())
-            .unwrap_or_default();
-        if label_text.trim().eq_ignore_ascii_case("Level") {
-            let level = info
-                .select(&val_sel)
+        } else if account_level.is_none() && trimmed.eq_ignore_ascii_case("Level") {
+            account_level = info
+                .select(&sel.sb_stat_value)
                 .next()
                 .and_then(|el| parse_leading_number(&el.text().collect::<String>()));
-            let prestige = info
-                .select(&pill_sel)
+            prestige_level = info
+                .select(&sel.sb_stat_prestige)
                 .next()
                 .and_then(|el| parse_leading_number(&el.text().collect::<String>()));
-            return (level, prestige);
+        }
+        if br_rank_rp.is_some() && account_level.is_some() {
+            break;
         }
     }
-    (None, None)
+
+    (br_rank_rp, account_level, prestige_level)
 }
 
 /// Extracts up to 3 profile-level equipped trackers on the currently selected legend.
 /// Strictly displayed as profile cosmetics/trackers; NEVER mixed into per-match metrics.
 fn extract_equipped_trackers(doc: &Html) -> Vec<EquippedTracker> {
-    let stat_sel = Selector::parse(".v2-selected .v2-stat").unwrap();
-    let label_sel = Selector::parse(".v2-stat__label").unwrap();
-    let val_sel = Selector::parse(".amount__total").unwrap();
-
+    let sel = selectors();
     let mut out = Vec::new();
-    for stat in doc.select(&stat_sel).take(3) {
+    for stat in doc.select(&sel.selected_stat).take(3) {
         let label = stat
-            .select(&label_sel)
+            .select(&sel.stat_label)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .unwrap_or_default();
         let value = stat
-            .select(&val_sel)
+            .select(&sel.amount_total)
             .next()
             .map(|el| el.text().collect::<String>().trim().to_string())
             .unwrap_or_default();
@@ -406,9 +389,9 @@ fn extract_equipped_trackers(doc: &Html) -> Vec<EquippedTracker> {
 }
 
 fn extract_rp_from_meta(doc: &Html) -> Option<u32> {
-    let meta_sel = Selector::parse("meta[name='description']").unwrap();
+    let sel = selectors();
     let content = doc
-        .select(&meta_sel)
+        .select(&sel.meta_desc)
         .next()
         .and_then(|el| el.value().attr("content"))?;
     let rp_idx = content.find(" RP)")?;
@@ -434,20 +417,18 @@ fn parse_leading_number(raw: &str) -> Option<u32> {
 /// Parses ALS match history strictly inside `#match-history` / `#MMv2Data`.
 /// Never pulls session summary deltas, top counters, weapon damage, or career totals.
 pub fn parse_als_match_history(doc: &Html) -> History {
-    let mh_sel = Selector::parse("#MMv2Data").unwrap();
-    let Some(container) = doc.select(&mh_sel).next() else {
+    let sel = selectors();
+    let Some(container) = doc.select(&sel.mmv2_data).next() else {
         return History::Unavailable {
             reason_code: HistoryUnavailableReason::SourceChanged,
             message: "未在页面中找到逐局记录区域，网页结构可能已调整。".into(),
         };
     };
 
-    let loading_sel = Selector::parse(".loading-indicator").unwrap();
-    let game_sel = Selector::parse(".v2-mh-session .v2-mh-session__game").unwrap();
-    let games: Vec<ElementRef<'_>> = container.select(&game_sel).collect();
+    let games: Vec<ElementRef<'_>> = container.select(&sel.mh_game).collect();
 
     if games.is_empty() {
-        if container.select(&loading_sel).next().is_some() {
+        if container.select(&sel.loading_indicator).next().is_some() {
             return History::Unavailable {
                 reason_code: HistoryUnavailableReason::LazyLoaded,
                 message: "已读取档案，来源暂未在初始页面提供逐局数据（需浏览器脚本加载）。".into(),
@@ -510,8 +491,8 @@ fn parse_single_als_game_card(el: ElementRef<'_>, display_order: u32) -> Option<
     let mut weapon_damage_notes: Vec<WeaponDamageNote> = Vec::new();
 
     // First look for explicit .v2-mh-game__legend if present
-    let leg_sel = Selector::parse(".v2-mh-game__legend, .legend-name").unwrap();
-    if let Some(l_el) = el.select(&leg_sel).next() {
+    let sel = selectors();
+    if let Some(l_el) = el.select(&sel.mh_legend).next() {
         let l_txt: String = l_el.text().collect();
         if !l_txt.trim().is_empty() {
             legend = Some(l_txt.trim().to_string());
@@ -586,12 +567,11 @@ fn parse_single_als_game_card(el: ElementRef<'_>, display_order: u32) -> Option<
 }
 
 fn parse_als_squad_status(doc: &Html) -> SquadStatus {
-    let squad_sel = Selector::parse("#squadData").unwrap();
-    let Some(el) = doc.select(&squad_sel).next() else {
+    let sel = selectors();
+    let Some(el) = doc.select(&sel.squad_data).next() else {
         return SquadStatus::Unknown;
     };
-    let loading_sel = Selector::parse(".loading-indicator").unwrap();
-    if el.select(&loading_sel).next().is_some() {
+    if el.select(&sel.loading_indicator).next().is_some() {
         return SquadStatus::Unavailable;
     }
     let txt = el.text().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
@@ -611,6 +591,9 @@ pub fn parse_br_rp_delta(line: &str) -> Option<i32> {
         .or_else(|| compact.strip_prefix("BR+"))
     {
         let digits: String = rest.replace(',', "");
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
         return digits.parse::<i32>().ok();
     }
     if let Some(rest) = compact
@@ -619,8 +602,11 @@ pub fn parse_br_rp_delta(line: &str) -> Option<i32> {
         .or_else(|| compact.strip_prefix("BR−"))
     {
         let digits: String = rest.replace(',', "");
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
         let v = digits.parse::<i32>().ok()?;
-        return Some(-v.abs());
+        return v.checked_neg();
     }
     None
 }
@@ -644,11 +630,15 @@ pub fn parse_rp_after_line(line: &str) -> Option<u32> {
 
 pub fn parse_duration_line(line: &str) -> Option<u32> {
     let trimmed = line.trim();
-    let rest = trimmed
-        .strip_prefix("Lasted")
-        .or_else(|| trimmed.strip_prefix("lasted"))
-        .or_else(|| trimmed.strip_prefix("时长"))?
-        .trim();
+    let rest = if trimmed.len() >= 6
+        && trimmed.is_char_boundary(6)
+        && trimmed[..6].eq_ignore_ascii_case("lasted")
+    {
+        &trimmed[6..]
+    } else {
+        trimmed.strip_prefix("时长")?
+    }
+    .trim();
 
     let mut total: u64 = 0;
     let mut matched = false;
@@ -710,4 +700,71 @@ pub fn is_cumulative_rejected_label(line: &str) -> bool {
         || low.contains("career damage")
         || low.contains("season ")
         || low.contains("total damage")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::DataMode;
+
+    #[test]
+    fn parse_br_rp_delta_rejects_i32_min_overflow_and_double_signs() {
+        assert_eq!(parse_br_rp_delta("BR▲349"), Some(349));
+        assert_eq!(parse_br_rp_delta("BR▼31"), Some(-31));
+        assert_eq!(parse_br_rp_delta("BR▼1,234"), Some(-1234));
+        assert_eq!(parse_br_rp_delta("BR▼0"), Some(0));
+        assert_eq!(parse_br_rp_delta("BR▼2147483647"), Some(-2147483647));
+        // Previously triggered i32::MIN.abs() overflow panic
+        assert_eq!(parse_br_rp_delta("BR▼-2147483648"), None);
+        assert_eq!(parse_br_rp_delta("BR▼2147483648"), None);
+        assert_eq!(parse_br_rp_delta("BR--2147483648"), None);
+        assert_eq!(parse_br_rp_delta("BR▲+50"), None);
+        assert_eq!(parse_br_rp_delta("BR▼-50"), None);
+    }
+
+    #[test]
+    fn parse_duration_line_handles_case_insensitive_lasted_and_cjk() {
+        assert_eq!(parse_duration_line("LASTED 20m 48s"), Some(1248));
+        assert_eq!(parse_duration_line("LaStEd 1h 2m 3s"), Some(3723));
+        assert_eq!(parse_duration_line("lasted 5m"), Some(300));
+        assert_eq!(parse_duration_line("时长 10m 5s"), Some(605));
+    }
+
+    #[test]
+    fn parse_als_html_respects_console_platform() {
+        let html = r#"
+        <html><body>
+          <script id="alsRecentProfile">{"u":"100001","p":"PS4","n":"ConsoleAce","l":"Wraith","r":"Diamond","d":2,"x":-1}</script>
+          <div class="v2-sb-stat__info">
+            <span class="v2-sb-stat__label">BR Rank</span>
+            <span class="v2-sb-stat__value">14,500</span>
+          </div>
+          <div class="v2-sb-stat__info">
+            <span class="v2-sb-stat__label">Level</span>
+            <span class="v2-sb-stat__value">220</span>
+            <span class="v2-sb-stat__pill--prestige">1</span>
+          </div>
+          <div id="MMv2Data"><div class="loading-indicator"></div></div>
+        </body></html>"#;
+        let req = LookupRequest {
+            request_id: "r-ps4".into(),
+            query: "100001".into(),
+            kind: LookupKind::AlsProfileKey,
+            platform: Platform::Ps4,
+            mode: DataMode::Live,
+            refresh: true,
+        };
+        let snap = parse_als_html(
+            html,
+            &req,
+            "https://apexlegendsstatus.com/profile/uid/PS4/100001",
+            "2026-12-31T10:00:00Z",
+        )
+        .unwrap();
+        assert_eq!(snap.player.platform, Platform::Ps4);
+        assert_eq!(snap.current_rp, Some(14500));
+        assert_eq!(snap.account_level, Some(220));
+        assert_eq!(snap.prestige_level, Some(1));
+        assert_eq!(snap.rank.as_deref(), Some("钻石 II"));
+    }
 }

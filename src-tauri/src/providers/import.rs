@@ -2,8 +2,8 @@ use chrono::Utc;
 
 use crate::domain::{
     CardOrigin, DataNamespace, EvidenceItem, History, ImportConfirmRequest, ImportPreviewRequest,
-    ImportPreviewResult, ImportRowWarning, Platform, PlayerRef, RankedCard, Snapshot, SourceId,
-    SquadStatus, Teammates, WeaponDamageNote, MAX_IMPORT_BYTES, MAX_QUERY_CHARS, SCHEMA_VERSION,
+    ImportPreviewResult, ImportRowWarning, PlayerRef, RankedCard, Snapshot, SourceId, SquadStatus,
+    Teammates, WeaponDamageNote, MAX_IMPORT_BYTES, MAX_QUERY_CHARS, SCHEMA_VERSION,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
@@ -429,7 +429,7 @@ pub fn build_manual_snapshot(req: &ImportConfirmRequest) -> Result<Snapshot, App
         namespace: DataNamespace::ManualImport,
         player: PlayerRef {
             source: SourceId::ManualImport,
-            platform: Platform::Pc,
+            platform: req.platform,
             profile_key,
             display_name: display_name.to_string(),
             verified_uid,
@@ -546,6 +546,7 @@ fn is_plausible_legend_line(line: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Platform;
 
     #[test]
     fn parses_prompt_example_exact_two_cards() {
@@ -655,5 +656,22 @@ Kills
         assert_eq!(res.cards[0].damage, None);
         assert_eq!(res.cards[0].kills, None);
         assert!(res.warnings.len() >= 3);
+    }
+
+    #[test]
+    fn build_manual_snapshot_preserves_requested_platform() {
+        let snap = build_manual_snapshot(&ImportConfirmRequest {
+            display_name: "ConsolePlayer".into(),
+            profile_key: None,
+            verified_uid: None,
+            platform: Platform::Ps4,
+            rank: Some("钻石 IV".into()),
+            current_rp: Some(12264),
+            season: Some(31),
+            split: Some(2),
+            raw_text: "Bangalore\nLasted 12m 0s\nBR▲120\n12,264 RP".into(),
+        })
+        .unwrap();
+        assert_eq!(snap.player.platform, Platform::Ps4);
     }
 }

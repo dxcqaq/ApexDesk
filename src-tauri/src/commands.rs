@@ -8,9 +8,9 @@ use crate::domain::{
     AppSettings, CachedSnapshotSummary, ClearResult, ClearScope, DataNamespace,
     ImportConfirmRequest, ImportPreviewRequest, ImportPreviewResult, LeaderboardPage,
     LiveLobbiesSnapshot, LookupRequest, MapRotationSnapshot, OpenSourceRequest, Platform,
-    PredatorCapSnapshot, ProviderHealth, RecentQueryEntry, RotationMode, SampleCatalog,
-    SaveSharePngRequest, SaveSharePngResult, SearchSuggestion, ServerStatusSnapshot, ShareReport,
-    ShareReportRequest, Snapshot, SourceId,
+    PredatorCapSnapshot, ProviderHealth, RecentQueryEntry, RotationMode, SaveSharePngRequest,
+    SaveSharePngResult, SearchSuggestion, ServerStatusSnapshot, ShareReport, ShareReportRequest,
+    Snapshot, SourceId,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::key_store::ApiKeyStatus;
@@ -112,11 +112,6 @@ pub async fn save_api_key(
 #[tauri::command]
 pub async fn clear_api_key(state: State<'_, AppState>) -> Result<ApiKeyStatus, AppError> {
     state.service.clear_api_key().await
-}
-
-#[tauri::command]
-pub async fn list_sample_profiles(state: State<'_, AppState>) -> Result<SampleCatalog, AppError> {
-    Ok(state.service.list_sample_profiles())
 }
 
 #[tauri::command]
@@ -241,6 +236,10 @@ pub async fn save_share_png(request: SaveSharePngRequest) -> Result<SaveSharePng
         .png_base64
         .strip_prefix("data:image/png;base64,")
         .unwrap_or(&request.png_base64);
+
+    if cleaned_b64.len() > (MAX_PNG_BYTES * 4 / 3) + 4 {
+        return Err(AppError::invalid_input("战报图片超过 8 MiB 大小限制。"));
+    }
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(cleaned_b64)

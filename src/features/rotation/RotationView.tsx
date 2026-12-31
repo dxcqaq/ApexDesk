@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
-import { formatLocalTimeShort, formatMapName } from '../../api/legends';
+import { formatLocalTimeShort, formatMapName, translateGameMode } from '../../api/legends';
 import type {
   AppError,
   MapRotationSnapshot,
@@ -9,21 +9,13 @@ import type {
   RotationMode,
   ServerStatusSnapshot,
 } from '../../api/types';
+import { MapCountdown } from '../../components/MapCountdown';
 import { SafeImage } from '../../components/SafeImage';
 
 export interface RotationViewProps {
   api: ApexDeskApi;
   nowProvider?: () => number;
   onOpenExternal: (target: OpenSourceTarget) => void;
-}
-
-function formatCountdown(remainingMs: number): string {
-  const totalSec = Math.max(0, Math.floor(remainingMs / 1000));
-  const h = Math.floor(totalSec / 3600);
-  const m = Math.floor((totalSec % 3600) / 60);
-  const s = totalSec % 60;
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(h)}:${pad(m)}:${pad(s)}`;
 }
 
 const MODE_META: Record<RotationMode, { title: string; accent: string; target: OpenSourceTarget }> = {
@@ -97,23 +89,37 @@ export function RotationView({
   const [rotations, setRotations] = useState<MapRotationSnapshot[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [nowMs, setNowMs] = useState<number>(() => nowProvider());
 
   const [serverStatus, setServerStatus] = useState<ServerStatusSnapshot | null>(null);
   const [loadingServers, setLoadingServers] = useState(false);
   const [serverError, setServerError] = useState<string | null>(null);
 
+  const rotSeqRef = useRef(0);
+  const srvSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      rotSeqRef.current += 1;
+      srvSeqRef.current += 1;
+    };
+  }, []);
+
   const loadAll = useCallback(
     async (refresh: boolean) => {
+      const seq = ++rotSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
         const list = await api.getAllRotations(refresh);
+        if (rotSeqRef.current !== seq) return;
         setRotations(list);
       } catch (e) {
+        if (rotSeqRef.current !== seq) return;
         setErrorMsg((e as AppError).message || '暂时无法读取实时地图轮换。');
       } finally {
-        setLoading(false);
+        if (rotSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [api],
@@ -122,15 +128,20 @@ export function RotationView({
   const loadServers = useCallback(
     async (refresh: boolean) => {
       if (typeof api.getServerStatus !== 'function') return;
+      const seq = ++srvSeqRef.current;
       setLoadingServers(true);
       setServerError(null);
       try {
         const snap = await api.getServerStatus(refresh);
+        if (srvSeqRef.current !== seq) return;
         setServerStatus(snap);
       } catch (e) {
+        if (srvSeqRef.current !== seq) return;
         setServerError((e as AppError).message || '暂时无法获取 EA / Apex 服务器节点状态。');
       } finally {
-        setLoadingServers(false);
+        if (srvSeqRef.current === seq) {
+          setLoadingServers(false);
+        }
       }
     },
     [api],
@@ -141,24 +152,8 @@ export function RotationView({
     void loadServers(false);
   }, [loadAll, loadServers]);
 
-  useEffect(() => {
-    const id = window.setInterval(() => setNowMs(nowProvider()), 1000);
-    return () => window.clearInterval(id);
-  }, [nowProvider]);
-
   function renderCard(d: MapRotationSnapshot) {
     const meta = MODE_META[d.mode];
-    const startMs = d.start_utc ? Date.parse(d.start_utc) : Number.NaN;
-    const endMs = d.end_utc ? Date.parse(d.end_utc) : Number.NaN;
-    const hasValidEnd = Number.isFinite(endMs);
-    const hasValidWindow = Number.isFinite(startMs) && hasValidEnd && endMs > startMs;
-    const remainingMs = hasValidEnd ? endMs - nowMs : null;
-    const isExpired = d.status === 'expired' || (remainingMs !== null && remainingMs <= 0);
-    const elapsedPct =
-      hasValidWindow && !isExpired
-        ? Math.min(100, Math.max(0, ((nowMs - startMs) / (endMs - startMs)) * 100))
-        : null;
-
     const currentTitle = d.current_map ? formatMapName(d.current_map) : '当前地图暂不可用';
 
     return (
@@ -180,7 +175,11 @@ export function RotationView({
               <span className="map-mode-pill" style={{ color: meta.accent }}>
                 {meta.title}
               </span>
-              {d.event_name && <span className="map-mode-pill">{d.event_name}</span>}
+              {d.event_name && (
+                <span className="map-mode-pill" title={d.event_name}>
+                  {translateGameMode(d.event_name)}
+                </span>
+              )}
             </div>
             <button
               type="button"
@@ -198,42 +197,14 @@ export function RotationView({
               {currentTitle}
             </div>
 
-            {d.status === 'unavailable' ? (
-              <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--warn-amber)' }}>
-                来源暂未提供该模式地图
-              </div>
-            ) : !hasValidEnd ? (
-              <div style={{ fontSize: 13, fontWeight: 500, color: 'var(--warn-amber)' }}>
-                缺少明确 UTC 切换时间，不显示倒计时
-              </div>
-            ) : isExpired ? (
-              <div className="countdown-big" style={{ color: 'var(--warn-amber)', fontSize: 19 }}>
-                等待来源更新
-              </div>
-            ) : (
-              <div>
-                <div className="row-actions" style={{ justifyContent: 'space-between' }}>
-                  <span className="hint-text">距离切换还剩</span>
-                  {elapsedPct !== null && (
-                    <span className="hint-text tabular">已进行 {Math.round(elapsedPct)}%</span>
-                  )}
-                </div>
-                <div
-                  className="map-card-countdown num-display"
-                  style={{ color: meta.accent, marginTop: 4 }}
-                >
-                  {formatCountdown(remainingMs ?? 0)}
-                </div>
-                {elapsedPct !== null && (
-                  <div className="coverage-bar-track" aria-hidden="true">
-                    <div
-                      className="coverage-bar-fill"
-                      style={{ width: `${elapsedPct}%`, background: meta.accent }}
-                    />
-                  </div>
-                )}
-              </div>
-            )}
+            <MapCountdown
+              startUtc={d.start_utc}
+              endUtc={d.end_utc}
+              status={d.status}
+              accent={meta.accent}
+              variant="detailed"
+              nowProvider={nowProvider}
+            />
           </div>
 
           <div className="map-card-footer">

@@ -4,7 +4,6 @@ pub mod fixture;
 pub mod import;
 pub mod leaderboard;
 pub mod maps;
-pub mod veryapex;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,12 +20,19 @@ use crate::error::{AppError, ErrorCode};
 pub const REQUEST_TIMEOUT_SECS: u64 = 12;
 pub const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 pub const CACHE_TTL_SECS: u64 = 180;
+const MAX_REDIRECT_HOPS: usize = 5;
 const ALLOWED_FETCH_HOSTS: &[&str] = &[
     "api.mozambiquehe.re",
     "apexlegendsstatus.com",
     "apexranked.com",
 ];
 const AUTH_HEADER_ALLOWED_HOST: &str = "api.mozambiquehe.re";
+const APEXRANKED_HOST: &str = "apexranked.com";
+const USER_AGENT: &str = concat!(
+    "ApexDesk/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/dxcqaq/ApexDesk)"
+);
 
 #[derive(Debug, Clone)]
 pub struct HttpResponse {
@@ -64,18 +70,49 @@ pub struct SafeHttpClient {
 
 impl SafeHttpClient {
     pub fn new() -> Result<Self, AppError> {
+        let redirect_policy = Policy::custom(|attempt| {
+            match Self::validate_redirect_hop(attempt.previous().len(), attempt.url()) {
+                Ok(()) => attempt.follow(),
+                Err(reason) => attempt.error(reason),
+            }
+        });
         let client = reqwest::Client::builder()
             .use_rustls_tls()
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .connect_timeout(Duration::from_secs(8))
-            .redirect(Policy::limited(5))
-            .user_agent("ApexDesk/0.2 (+https://github.com/dxcqaq/ApexDesk)")
+            .redirect(redirect_policy)
+            .user_agent(USER_AGENT)
             .build()
             .map_err(|_| AppError::new(ErrorCode::Offline, "初始化网络客户端失败。"))?;
         Ok(Self {
             client,
             state: Mutex::new(HostGuardState::default()),
         })
+    }
+
+    pub fn validate_redirect_hop(previous_hops: usize, next_url: &Url) -> Result<(), &'static str> {
+        if previous_hops > MAX_REDIRECT_HOPS {
+            return Err("too many redirects");
+        }
+        if next_url.scheme() != "https" {
+            return Err("redirect scheme must be https");
+        }
+        let Some(host) = next_url.host_str() else {
+            return Err("redirect missing host");
+        };
+        let lower_host = host.to_ascii_lowercase();
+        if !ALLOWED_FETCH_HOSTS.contains(&lower_host.as_str()) {
+            return Err("redirect target host not in allowlist");
+        }
+        Ok(())
+    }
+
+    fn host_concurrency_limit(host: &str) -> usize {
+        if host == APEXRANKED_HOST {
+            3
+        } else {
+            1
+        }
     }
 
     pub fn validate_fetch_url(raw_url: &str) -> Result<(Url, String), AppError> {
@@ -141,10 +178,11 @@ impl SafeHttpClient {
                 }
                 guard.cooldown_until.remove(&host);
             }
+            let limit = Self::host_concurrency_limit(&host);
             guard
                 .semaphores
                 .entry(host.clone())
-                .or_insert_with(|| Arc::new(Semaphore::new(1)))
+                .or_insert_with(|| Arc::new(Semaphore::new(limit)))
                 .clone()
         };
 
@@ -200,9 +238,22 @@ impl SafeHttpClient {
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<u64>().ok());
 
-        let mut buf: Vec<u8> = Vec::new();
+        if let Some(cl) = resp.content_length() {
+            if cl > MAX_RESPONSE_BYTES as u64 {
+                return Err(AppError::new(
+                    ErrorCode::SourceChanged,
+                    "来源响应体超过 5 MiB 限制，已中止读取。",
+                ));
+            }
+        }
+
+        let initial_cap = resp
+            .content_length()
+            .map(|cl| (cl as usize).min(MAX_RESPONSE_BYTES))
+            .unwrap_or(0);
+        let mut buf: Vec<u8> = Vec::with_capacity(initial_cap);
         while let Some(chunk) = resp.chunk().await.map_err(map_reqwest_error)? {
-            if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            if chunk.len() > MAX_RESPONSE_BYTES - buf.len() {
                 return Err(AppError::new(
                     ErrorCode::SourceChanged,
                     "来源响应体超过 5 MiB 限制，已中止读取。",
@@ -252,7 +303,9 @@ impl HttpTransport for SafeHttpClient {
 }
 
 fn map_reqwest_error(err: reqwest::Error) -> AppError {
-    if err.is_timeout() {
+    if err.is_redirect() {
+        AppError::invalid_input("来源重定向次数超限或跳转地址不在允许的白名单范围内。")
+    } else if err.is_timeout() {
         AppError::new(
             ErrorCode::Timeout,
             "请求来源超时（超过 12 秒），请检查网络或代理后重试。",
@@ -268,7 +321,10 @@ fn map_reqwest_error(err: reqwest::Error) -> AppError {
 }
 
 pub fn is_verification_interstitial(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
+    is_verification_interstitial_lower(&body.to_ascii_lowercase())
+}
+
+pub fn is_verification_interstitial_lower(lower: &str) -> bool {
     let has_interstitial_title = lower.contains("<title>just a moment")
         || lower.contains("attention required! | cloudflare")
         || lower.contains("verify you are human")
@@ -277,4 +333,41 @@ pub fn is_verification_interstitial(body: &str) -> bool {
         || lower.contains("cf-turnstile")
         || lower.contains("cf-browser-verification");
     has_interstitial_title || has_challenge_form
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redirect_policy_enforces_hop_limit_https_and_host_allowlist() {
+        let ok_url = Url::parse("https://apexranked.com/PredAce").unwrap();
+        assert!(SafeHttpClient::validate_redirect_hop(1, &ok_url).is_ok());
+        assert!(SafeHttpClient::validate_redirect_hop(5, &ok_url).is_ok());
+        assert!(SafeHttpClient::validate_redirect_hop(6, &ok_url).is_err());
+
+        let http_downgrade = Url::parse("http://apexranked.com/PredAce").unwrap();
+        assert!(SafeHttpClient::validate_redirect_hop(1, &http_downgrade).is_err());
+
+        for disallowed in [
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1:8080/admin",
+            "https://localhost/internal",
+            "https://evil.example.com/steal",
+            "https://apexranked.com.evil.com/fake",
+        ] {
+            let u = Url::parse(disallowed).unwrap();
+            assert!(
+                SafeHttpClient::validate_redirect_hop(1, &u).is_err(),
+                "must reject redirect to {disallowed}"
+            );
+        }
+
+        assert_eq!(SafeHttpClient::host_concurrency_limit("apexranked.com"), 3);
+        assert_eq!(
+            SafeHttpClient::host_concurrency_limit("api.mozambiquehe.re"),
+            1
+        );
+        assert!(USER_AGENT.starts_with("ApexDesk/"));
+    }
 }

@@ -35,6 +35,18 @@ const MAP_ZH_MAP: Record<string, string> = {
   'kings canyon': '诸王峡谷',
   'broken moon': '残月',
   'e-district': '电子区',
+  thunderdome: '雷霆堡',
+  'habitat 4': '4号栖息地',
+  'phase runner': '相位穿梭器',
+  'the core': '核心区',
+  'zeus station': '宙斯站',
+  'skull town': '骷髅镇',
+  overflow: '熔岩溢流',
+  'party crasher': '派对破坏者',
+  "wattson's pylon": '沃特森能量塔',
+  siphon: '熔岩虹吸',
+  estates: '庄园',
+  'production yard': '生产区',
 };
 
 export function formatLegendName(raw: string | null): string {
@@ -51,20 +63,22 @@ export function formatMapName(raw: string | null): string {
 }
 
 export function formatDurationMmSs(seconds: number | null): string {
-  if (seconds === null || seconds < 0) return '未记录';
-  const h = Math.floor(seconds / 3600);
-  const m = Math.floor((seconds % 3600) / 60);
-  const s = seconds % 60;
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '未记录';
+  const total = Math.floor(seconds);
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  const s = total % 60;
   const pad = (n: number) => String(n).padStart(2, '0');
   return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
 }
 
 export function formatThousands(val: number | null): string {
-  if (val === null) return '未记录';
+  if (val === null || !Number.isFinite(val)) return '未记录';
   return val.toLocaleString('en-US');
 }
 
 export function formatSignedRp(delta: number): string {
+  if (!Number.isFinite(delta)) return '0';
   if (delta > 0) return `+${delta.toLocaleString('en-US')}`;
   if (delta < 0) return `−${Math.abs(delta).toLocaleString('en-US')}`;
   return '0';
@@ -797,4 +811,49 @@ export function translateBanReason(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '无封禁记录';
   const trimmed = raw.trim();
   return BAN_REASON_ZH_MAP[trimmed.toLowerCase()] ?? trimmed;
+}
+
+export function formatTierZh(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return '未记录';
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (lower.includes('predator')) return 'Apex 猎杀者';
+  if (lower.includes('master')) return '大师';
+
+  const divMatch = trimmed.match(/\b(IV|III|II|I|[1-4])\b/i);
+  const divSuffix = divMatch?.[1] ? ` ${divMatch[1].toUpperCase()}` : '';
+
+  if (lower.includes('diamond')) return `钻石${divSuffix}`;
+  if (lower.includes('platinum')) return `白金${divSuffix}`;
+  if (lower.includes('gold')) return `黄金${divSuffix}`;
+  if (lower.includes('silver')) return `白银${divSuffix}`;
+  if (lower.includes('bronze')) return `青铜${divSuffix}`;
+  if (lower.includes('rookie')) return `菜鸟${divSuffix}`;
+  if (lower.includes('unranked')) return '未定级';
+  return trimmed;
+}
+
+const EVIDENCE_MODULE_ZH_MAP: Record<string, string> = {
+  profile: '玩家档案',
+  history: '排位历史',
+  squad: '车队信息',
+  rotation: '地图轮换',
+};
+
+export function translateEvidenceModule(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return EVIDENCE_MODULE_ZH_MAP[key] ?? raw;
+}
+
+const SOURCE_ID_ZH_MAP: Record<string, string> = {
+  apex_legends_status: 'ALS 官方 API',
+  apex_ranked: 'ApexRanked 实时榜单',
+  manual_import: '用户手动导入',
+  veryapex: 'VeryApex',
+  tracker: 'Apex Tracker',
+};
+
+export function translateSourceId(raw: string): string {
+  const key = raw.trim().toLowerCase();
+  return SOURCE_ID_ZH_MAP[key] ?? raw;
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import {
@@ -67,17 +67,17 @@ export function groupLobbyMembers(members: LobbyMember[]): GroupedLobbyMembers {
   };
 }
 
-export function resolveLobbyHeat(heat: number): { label: string; badgeClass: string } {
+export function resolveLobbyHeat(heat: number): { label: string } {
   if (heat >= 4) {
-    return { label: '极高强度', badgeClass: 'badge-pred' };
+    return { label: '极高强度' };
   }
   if (heat === 3) {
-    return { label: '高强度', badgeClass: 'badge-warn' };
+    return { label: '高强度' };
   }
   if (heat === 2) {
-    return { label: '中强度', badgeClass: 'badge-info' };
+    return { label: '中强度' };
   }
-  return { label: '常规对局', badgeClass: '' };
+  return { label: '常规对局' };
 }
 
 function resolveHeatColor(heat: number): string {
@@ -105,18 +105,31 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      loadSeqRef.current += 1;
+    };
+  }, []);
+
   const loadLobbies = useCallback(
     async (plat: Platform, refresh: boolean) => {
       if (typeof api.getLiveLobbies !== 'function') return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setErrorMsg(null);
       try {
         const res = await api.getLiveLobbies(plat, refresh);
+        if (loadSeqRef.current !== seq) return;
         setData(res);
       } catch (e) {
+        if (loadSeqRef.current !== seq) return;
         setErrorMsg((e as AppError).message || '暂时无法拉取实时猎杀对局与车队信息。');
       } finally {
-        setLoading(false);
+        if (loadSeqRef.current === seq) {
+          setLoading(false);
+        }
       }
     },
     [api],
@@ -126,26 +139,41 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
     void loadLobbies(platform, false);
   }, [platform, loadLobbies]);
 
-  const lobbies = data?.lobbies ?? [];
+  const activePlatform = data?.platform ?? platform;
+  const lobbies = useMemo(() => data?.lobbies ?? [], [data]);
 
-  const totalConfirmedStacks = useMemo(() => {
-    return lobbies.reduce((acc, lobby) => {
-      const grouped = groupLobbyMembers(lobby.members);
-      return acc + Math.max(lobby.confirmed_stacks, grouped.squads.length);
-    }, 0);
-  }, [lobbies]);
+  const groupedLobbies = useMemo(
+    () =>
+      lobbies.map((lobby) => ({
+        lobby,
+        grouped: groupLobbyMembers(lobby.members),
+      })),
+    [lobbies],
+  );
+
+  const totalConfirmedStacks = useMemo(
+    () =>
+      groupedLobbies.reduce(
+        (acc, { lobby, grouped }) => acc + Math.max(lobby.confirmed_stacks, grouped.squads.length),
+        0,
+      ),
+    [groupedLobbies],
+  );
 
   const normalizedQuery = filterText.trim().toLowerCase();
 
   const visibleLobbies = useMemo(() => {
-    const sorted = [...lobbies].sort((a, b) => {
-      if (b.difficulty_heat !== a.difficulty_heat) return b.difficulty_heat - a.difficulty_heat;
-      if (b.confirmed_stacks !== a.confirmed_stacks) return b.confirmed_stacks - a.confirmed_stacks;
-      return b.pred_density - a.pred_density;
+    const sorted = [...groupedLobbies].sort((a, b) => {
+      if (b.lobby.difficulty_heat !== a.lobby.difficulty_heat) {
+        return b.lobby.difficulty_heat - a.lobby.difficulty_heat;
+      }
+      if (b.lobby.confirmed_stacks !== a.lobby.confirmed_stacks) {
+        return b.lobby.confirmed_stacks - a.lobby.confirmed_stacks;
+      }
+      return b.lobby.pred_density - a.lobby.pred_density;
     });
 
-    return sorted.filter((lobby) => {
-      const grouped = groupLobbyMembers(lobby.members);
+    return sorted.filter(({ lobby, grouped }) => {
       if (onlyStacks && grouped.squads.length === 0 && lobby.confirmed_stacks === 0) {
         return false;
       }
@@ -156,9 +184,9 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
       if (mapMatch) return true;
       return lobby.members.some((m) => memberMatchesQuery(m, normalizedQuery));
     });
-  }, [lobbies, onlyStacks, normalizedQuery]);
+  }, [groupedLobbies, onlyStacks, normalizedQuery]);
 
-  function renderTeammateRow(member: LobbyMember) {
+  function renderTeammateRow(member: LobbyMember, targetPlatform: Platform) {
     const isMatched = Boolean(normalizedQuery && memberMatchesQuery(member, normalizedQuery));
     return (
       <button
@@ -166,7 +194,7 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
         type="button"
         className={`teammate-row ${isMatched ? 'matched' : ''}`}
         style={isMatched ? { background: 'rgba(56, 189, 248, 0.09)' } : undefined}
-        onClick={() => onSelectPlayerName(member.name, platform, member.profile_slug)}
+        onClick={() => onSelectPlayerName(member.name, targetPlatform, member.profile_slug)}
       >
         <div
           style={{
@@ -241,10 +269,16 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
     );
   }
 
-  function renderLobbyCard(lobby: LiveLobby) {
+  function renderLobbyCard({
+    lobby,
+    grouped,
+  }: {
+    lobby: LiveLobby;
+    grouped: GroupedLobbyMembers;
+  }) {
     const heat = resolveLobbyHeat(lobby.difficulty_heat);
     const heatColor = resolveHeatColor(lobby.difficulty_heat);
-    const { squads, solos } = groupLobbyMembers(lobby.members);
+    const { squads, solos } = grouped;
     const modeLabel = translateGameMode(lobby.game_mode);
 
     return (
@@ -342,7 +376,9 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
                   </span>
                 )}
               </div>
-              <div className="teammate-list">{sq.members.map(renderTeammateRow)}</div>
+              <div className="teammate-list">
+                {sq.members.map((m) => renderTeammateRow(m, activePlatform))}
+              </div>
             </div>
           ))}
 
@@ -363,7 +399,9 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
               >
                 同局单排 / 未识别组队（{solos.length} 人）
               </div>
-              <div className="teammate-list">{solos.map(renderTeammateRow)}</div>
+              <div className="teammate-list">
+                {solos.map((m) => renderTeammateRow(m, activePlatform))}
+              </div>
             </div>
           )}
 
@@ -424,10 +462,7 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
         </div>
 
         {/* Unified 3-cell hairline KPI strip */}
-        <div
-          className="kpi-strip"
-          style={{ gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', marginBottom: 16 }}
-        >
+        <div className="kpi-strip cols-3" style={{ marginBottom: 16 }}>
           <div className="kpi-cell">
             <div className="kpi-label">进行中猎杀对局</div>
             <div className="kpi-value num-display">
