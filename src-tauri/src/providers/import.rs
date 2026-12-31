@@ -8,9 +8,9 @@ use crate::domain::{
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
 use crate::providers::als::{
-    is_cumulative_rejected_label, is_standalone_damage_label, is_standalone_kills_label,
-    is_weapon_damage_label, parse_br_rp_delta, parse_duration_line, parse_exact_u32,
-    parse_rp_after_line,
+    contains_ascii_icase, is_cumulative_rejected_label, is_standalone_damage_label,
+    is_standalone_kills_label, is_weapon_damage_label, parse_br_rp_delta, parse_duration_line,
+    parse_exact_u32, parse_rp_after_line,
 };
 
 #[derive(Default)]
@@ -53,7 +53,14 @@ impl CardBuilder {
 }
 
 pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult, AppError> {
-    if req.raw_text.len() > MAX_IMPORT_BYTES {
+    preview_import_raw(&req.raw_text, req.current_rp)
+}
+
+fn preview_import_raw(
+    raw_text: &str,
+    current_rp: Option<u32>,
+) -> Result<ImportPreviewResult, AppError> {
+    if raw_text.len() > MAX_IMPORT_BYTES {
         return Err(AppError::new(
             ErrorCode::InvalidImport,
             format!(
@@ -63,15 +70,14 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
         ));
     }
 
-    if req.raw_text.trim().is_empty() {
+    if raw_text.trim().is_empty() {
         return Err(AppError::new(
             ErrorCode::InvalidImport,
             "粘贴内容为空，请粘贴从公开战绩页复制的可见排位记录。",
         ));
     }
 
-    if req
-        .raw_text
+    if raw_text
         .chars()
         .any(|c| c.is_control() && c != '\n' && c != '\r' && c != '\t')
     {
@@ -81,11 +87,10 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
         ));
     }
 
-    let lines: Vec<(usize, String)> = req
-        .raw_text
+    let lines: Vec<(usize, &str)> = raw_text
         .lines()
         .enumerate()
-        .map(|(i, l)| (i + 1, l.trim().to_string()))
+        .map(|(i, l)| (i + 1, l.trim()))
         .collect();
 
     let mut cards: Vec<RankedCard> = Vec::new();
@@ -95,7 +100,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
 
     let mut idx = 0;
     while idx < lines.len() {
-        let (line_no, ref line) = lines[idx];
+        let (line_no, line) = lines[idx];
         if line.is_empty() {
             idx += 1;
             continue;
@@ -150,7 +155,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
         }
 
         // Check duration (e.g., "Lasted 20m 48s")
-        if line.to_ascii_lowercase().starts_with("lasted") || line.starts_with("时长") {
+        if starts_with_ascii_icase(line, "lasted") || line.starts_with("时长") {
             match parse_duration_line(line) {
                 Some(secs) => {
                     if current.rp_delta.is_some() && current.duration_s.is_some() {
@@ -267,7 +272,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
             if let Some((val_line_no, val_str)) = next_non_empty(&lines, idx + 1) {
                 if let Some(v) = parse_exact_u32(val_str) {
                     current.weapon_damage_notes.push(WeaponDamageNote {
-                        label: line.clone(),
+                        label: line.to_string(),
                         value: v,
                     });
                     idx = val_line_no;
@@ -282,7 +287,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
         if is_plausible_legend_line(line) {
             let lookahead_is_card_start = next_non_empty(&lines, idx + 1)
                 .map(|(_, next)| {
-                    next.to_ascii_lowercase().starts_with("lasted")
+                    starts_with_ascii_icase(next, "lasted")
                         || next.starts_with("时长")
                         || parse_br_rp_delta(next).is_some()
                 })
@@ -296,7 +301,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
                 } else if current.has_any_field && current.rp_delta.is_some() {
                     current = CardBuilder::default();
                 }
-                current.legend = Some(line.clone());
+                current.legend = Some(line.to_string());
                 current.has_any_field = true;
                 idx += 1;
                 continue;
@@ -318,7 +323,7 @@ pub fn preview_import(req: &ImportPreviewRequest) -> Result<ImportPreviewResult,
         }
     }
 
-    let metrics = compute_window_metrics(&cards, req.current_rp, Some(DEFAULT_RECENT_WINDOW));
+    let metrics = compute_window_metrics(&cards, current_rp, Some(DEFAULT_RECENT_WINDOW));
 
     Ok(ImportPreviewResult {
         cards,
@@ -340,14 +345,30 @@ pub fn build_manual_snapshot(req: &ImportConfirmRequest) -> Result<Snapshot, App
         ));
     }
 
-    let preview = preview_import(&ImportPreviewRequest {
-        raw_text: req.raw_text.clone(),
-        platform: req.platform,
-        display_name: Some(display_name.to_string()),
-        profile_key: req.profile_key.clone(),
-        rank: req.rank.clone(),
-        current_rp: req.current_rp,
-    })?;
+    let rank = match req.rank.as_deref() {
+        Some(raw) => {
+            if raw.chars().any(char::is_control) {
+                return Err(AppError::new(
+                    ErrorCode::InvalidImport,
+                    "段位文本包含非法控制字符，已拒绝导入。",
+                ));
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if trimmed.chars().count() > MAX_QUERY_CHARS {
+                return Err(AppError::new(
+                    ErrorCode::InvalidImport,
+                    format!("段位文本超过 {MAX_QUERY_CHARS} 个字符上限，请精简后再试。"),
+                ));
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
+    let preview = preview_import_raw(&req.raw_text, req.current_rp)?;
 
     if preview.cards.is_empty() {
         return Err(AppError::new(
@@ -436,12 +457,7 @@ pub fn build_manual_snapshot(req: &ImportConfirmRequest) -> Result<Snapshot, App
         },
         season: req.season,
         split: req.split,
-        rank: req
-            .rank
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string),
+        rank,
         current_rp: inferred_rp,
         current_legend: preview.cards.first().and_then(|c| c.legend.clone()),
         avatar_url: None,
@@ -484,13 +500,19 @@ pub fn build_manual_snapshot(req: &ImportConfirmRequest) -> Result<Snapshot, App
     })
 }
 
-fn next_non_empty(lines: &[(usize, String)], start_idx: usize) -> Option<(usize, &str)> {
+fn next_non_empty<'a>(lines: &[(usize, &'a str)], start_idx: usize) -> Option<(usize, &'a str)> {
     for (idx, (_, s)) in lines.iter().enumerate().skip(start_idx) {
         if !s.is_empty() {
-            return Some((idx + 1, s.as_str()));
+            return Some((idx + 1, *s));
         }
     }
     None
+}
+
+fn starts_with_ascii_icase(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 enum StatParse {
@@ -501,35 +523,61 @@ enum StatParse {
 }
 
 fn parse_strict_stat_u32(raw: &str) -> StatParse {
-    let cleaned = raw.trim().replace(',', "");
-    if cleaned.is_empty() {
+    let mut chars = raw.trim().chars().filter(|&c| c != ',').peekable();
+    let Some(&first) = chars.peek() else {
         return StatParse::NotNumber;
-    }
-    if cleaned.starts_with('-') || cleaned.starts_with('−') {
-        let rest = cleaned.trim_start_matches(['-', '−']);
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return StatParse::Negative;
+    };
+    if first == '-' || first == '−' {
+        while matches!(chars.peek(), Some('-' | '−')) {
+            chars.next();
         }
-        return StatParse::NotNumber;
+        let mut has_digit = false;
+        for c in chars {
+            if !c.is_ascii_digit() {
+                return StatParse::NotNumber;
+            }
+            has_digit = true;
+        }
+        return if has_digit {
+            StatParse::Negative
+        } else {
+            StatParse::NotNumber
+        };
     }
-    if !cleaned.chars().all(|c| c.is_ascii_digit()) {
-        return StatParse::NotNumber;
+
+    let mut acc: u32 = 0;
+    let mut has_digit = false;
+    let mut overflowed = false;
+    for c in chars {
+        let Some(d) = c.to_digit(10) else {
+            return StatParse::NotNumber;
+        };
+        has_digit = true;
+        if !overflowed {
+            match acc.checked_mul(10).and_then(|v| v.checked_add(d)) {
+                Some(v) if v <= 100_000 => acc = v,
+                _ => overflowed = true,
+            }
+        }
     }
-    match cleaned.parse::<u32>() {
-        Ok(v) if v <= 100_000 => StatParse::Valid(v),
-        _ => StatParse::Overflow,
+    if !has_digit {
+        StatParse::NotNumber
+    } else if overflowed {
+        StatParse::Overflow
+    } else {
+        StatParse::Valid(acc)
     }
 }
 
 fn is_session_or_unranked_line(line: &str) -> bool {
-    let low = line.trim().to_ascii_lowercase();
-    low == "battle royale"
-        || low.contains("game mode unknown")
-        || low.starts_with("session ")
-        || low.contains("session total")
-        || low == "trios"
-        || low == "duos"
-        || low == "trio"
+    let t = line.trim();
+    t.eq_ignore_ascii_case("battle royale")
+        || contains_ascii_icase(t, "game mode unknown")
+        || starts_with_ascii_icase(t, "session ")
+        || contains_ascii_icase(t, "session total")
+        || t.eq_ignore_ascii_case("trios")
+        || t.eq_ignore_ascii_case("duos")
+        || t.eq_ignore_ascii_case("trio")
 }
 
 fn is_plausible_legend_line(line: &str) -> bool {
@@ -673,5 +721,38 @@ Kills
         })
         .unwrap();
         assert_eq!(snap.player.platform, Platform::Ps4);
+    }
+
+    #[test]
+    fn build_manual_snapshot_rejects_control_chars_and_overlong_rank() {
+        let valid_raw = "Bangalore\nLasted 12m 0s\nBR▲120\n12,264 RP";
+        let make_req = |rank: Option<String>| ImportConfirmRequest {
+            display_name: "RankTester".into(),
+            profile_key: None,
+            verified_uid: None,
+            platform: Platform::Pc,
+            rank,
+            current_rp: Some(12264),
+            season: Some(31),
+            split: Some(2),
+            raw_text: valid_raw.into(),
+        };
+
+        for bad_rank in [
+            "钻石\x07IV".to_string(),
+            "钻石\nIV".to_string(),
+            "\x00".to_string(),
+            "段".repeat(65),
+            "a".repeat(65),
+        ] {
+            let err = build_manual_snapshot(&make_req(Some(bad_rank))).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidImport);
+        }
+
+        let ok_bound = build_manual_snapshot(&make_req(Some("a".repeat(64)))).unwrap();
+        assert_eq!(ok_bound.rank.as_deref().map(str::len), Some(64));
+
+        let ok_blank = build_manual_snapshot(&make_req(Some("   ".into()))).unwrap();
+        assert_eq!(ok_blank.rank, None);
     }
 }

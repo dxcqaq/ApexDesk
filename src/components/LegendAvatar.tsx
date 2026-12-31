@@ -1,5 +1,7 @@
-import { useId } from 'react';
+import { memo, useId, useMemo } from 'react';
 import { formatLegendName } from '../api/legends';
+
+const UNSAFE_SVG_ID_RE = /[^a-zA-Z0-9_-]/g;
 
 type LegendClass = 'assault' | 'skirmisher' | 'recon' | 'support' | 'controller' | 'unknown';
 
@@ -222,11 +224,16 @@ export interface LegendAvatarProps {
  * Chamfered Obsidian Editorial matte carbon fallback avatar for Apex legends.
  * Precision bevel rim, subtle diagonal accent line & crisp ClearType-friendly typography.
  */
-export function LegendAvatar({ legend, size = 34, showCode = false }: LegendAvatarProps) {
+export const LegendAvatar = memo(function LegendAvatar({
+  legend,
+  size = 34,
+  showCode = false,
+}: LegendAvatarProps) {
   const meta = resolveLegendMeta(legend);
   const zh = formatLegendName(legend ?? null);
   const initial = zh !== '未记录' ? zh.slice(0, 1) : '?';
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const rawId = useId();
+  const uid = useMemo(() => rawId.replace(UNSAFE_SVG_ID_RE, ''), [rawId]);
 
   const clipId = `la-clip-${uid}`;
   const bgId = `la-bg-${uid}`;
@@ -394,4 +401,4 @@ export function LegendAvatar({ legend, size = 34, showCode = false }: LegendAvat
       )}
     </svg>
   );
-}
+});

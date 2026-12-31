@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import type { AppError, ShareReport, ShareWindowMode, Snapshot } from '../../api/types';
+import { useModalDialog } from '../../hooks/useModalDialog';
 import { drawShareCardCanvas, SHARE_PNG_HEIGHT, SHARE_PNG_WIDTH } from './renderCanvas';
 
 interface ShareModalProps {
@@ -30,6 +31,17 @@ export function ShareModal({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useModalDialog(open && snapshot !== null, onClose, dialogRef);
 
   useEffect(() => {
     setAnonymous(defaultAnonymous);
@@ -67,33 +79,29 @@ export function ShareModal({
     }
   }, [open, report]);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
   if (!open || !snapshot) return null;
 
   async function handleCopyText() {
     if (!report) return;
     try {
       await api.copyToClipboard(report.text);
-      onNotify('已复制纯文本战报到剪贴板（不含数字编号、队友和本地路径）。');
+      if (mountedRef.current) {
+        onNotify('已复制纯文本战报到剪贴板（不含数字编号、队友和本地路径）。');
+      }
     } catch (e) {
-      setErrorMsg((e as AppError).message || '复制失败。');
+      if (mountedRef.current) {
+        setErrorMsg((e as AppError).message || '复制失败。');
+      }
     }
   }
 
   async function handleSavePng() {
-    if (!report || !canvasRef.current) return;
+    if (!report || !canvasRef.current || saving) return;
     setSaving(true);
     setErrorMsg(null);
     try {
       const targetPath = await api.chooseSavePngPath('apexdesk-ranked-report.png');
+      if (!mountedRef.current || !canvasRef.current) return;
       if (!targetPath) {
         // User cancelled: zero side effects, zero residual files!
         onNotify('已取消保存战报图片，未写入任何文件。');
@@ -101,21 +109,33 @@ export function ShareModal({
       }
       const dataUrl = canvasRef.current.toDataURL('image/png');
       const result = await api.saveSharePng({ path: targetPath, png_base64: dataUrl });
+      if (!mountedRef.current) return;
       if (result.saved) {
         onNotify(`已本地保存 ${SHARE_PNG_WIDTH}×${SHARE_PNG_HEIGHT} 战报 PNG。`);
       }
     } catch (e) {
-      setErrorMsg((e as AppError).message || '保存 PNG 失败。');
+      if (mountedRef.current) {
+        setErrorMsg((e as AppError).message || '保存 PNG 失败。');
+      }
     } finally {
-      setSaving(false);
+      if (mountedRef.current) {
+        setSaving(false);
+      }
     }
   }
 
   const allCardsCount = snapshot.history.state === 'recorded' ? snapshot.history.cards.length : 0;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="个人战报预览">
-      <div className="modal">
+    <div className="modal-backdrop">
+      <div
+        className="modal"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="个人战报预览"
+      >
         <div className="card-header" style={{ marginBottom: 0 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>个人战报预览（文本 + 1200×675 PNG）</h3>
@@ -129,10 +149,19 @@ export function ShareModal({
         </div>
 
         <div className="row-actions" style={{ justifyContent: 'space-between' }}>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 8, cursor: 'pointer' }}>
+          <label
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 8,
+              cursor: saving ? 'not-allowed' : 'pointer',
+              opacity: saving ? 0.65 : 1,
+            }}
+          >
             <input
               type="checkbox"
               checked={anonymous}
+              disabled={saving}
               onChange={(e) => setAnonymous(e.target.checked)}
             />
             <span>匿名模式（显示为“匿名玩家”）</span>
@@ -143,6 +172,7 @@ export function ShareModal({
               <button
                 type="button"
                 className={windowMode === 'recent5' ? 'active' : ''}
+                disabled={saving}
                 onClick={() => onWindowModeChange('recent5')}
               >
                 最近 5 条
@@ -150,6 +180,7 @@ export function ShareModal({
               <button
                 type="button"
                 className={windowMode === 'all_visible' ? 'active' : ''}
+                disabled={saving}
                 onClick={() => onWindowModeChange('all_visible')}
               >
                 全部可见 ({allCardsCount})

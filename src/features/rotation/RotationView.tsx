@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import { formatLocalTimeShort, formatMapName, translateGameMode } from '../../api/legends';
@@ -17,6 +17,10 @@ export interface RotationViewProps {
   nowProvider?: () => number;
   onOpenExternal: (target: OpenSourceTarget) => void;
 }
+
+const SPACE_OR_HYPHEN_RE = /[\s-]+/g;
+const WHITESPACE_RE = /\s+/g;
+const SEPARATOR_RE = /[\s_-]+/g;
 
 const MODE_META: Record<RotationMode, { title: string; accent: string; target: OpenSourceTarget }> = {
   br_ranked: { title: 'BR 排位地图', accent: '#e5484d', target: 'als_ranked_map' },
@@ -56,14 +60,14 @@ const SERVER_REGION_ZH: Record<string, string> = {
 };
 
 function formatServerGroupName(raw: string): string {
-  const key = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  const key = raw.trim().toLowerCase().replace(SPACE_OR_HYPHEN_RE, '_');
   return SERVER_GROUP_ZH[key] ?? raw;
 }
 
 function formatServerRegionName(raw: string): string {
   const cleaned = raw.trim();
-  const keyHyphen = cleaned.toLowerCase().replace(/\s+/g, '-');
-  const keyCompact = cleaned.toLowerCase().replace(/[\s_-]+/g, '');
+  const keyHyphen = cleaned.toLowerCase().replace(WHITESPACE_RE, '-');
+  const keyCompact = cleaned.toLowerCase().replace(SEPARATOR_RE, '');
   return SERVER_REGION_ZH[keyHyphen] ?? SERVER_REGION_ZH[keyCompact] ?? cleaned;
 }
 
@@ -75,13 +79,11 @@ function resolveServerStatusMeta(status: string): { dotClass: string; label: str
   if (norm === 'SLOW' || norm === 'DEGRADED') {
     return { dotClass: 'dot-partial', label: '偏慢', color: 'var(--warn-amber)' };
   }
-  if (norm === 'DOWN' || norm === 'OFFLINE' || norm === 'ERROR') {
-    return { dotClass: 'dot-down', label: '异常', color: 'var(--rp-neg)' };
-  }
+  // DOWN / OFFLINE / ERROR and any unknown status report as '异常'
   return { dotClass: 'dot-down', label: '异常', color: 'var(--rp-neg)' };
 }
 
-export function RotationView({
+export const RotationView = memo(function RotationView({
   api,
   nowProvider = Date.now,
   onOpenExternal,
@@ -376,4 +378,4 @@ export function RotationView({
       </section>
     </div>
   );
-}
+});

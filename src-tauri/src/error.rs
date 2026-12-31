@@ -92,10 +92,15 @@ pub fn sanitize_error_message(raw: &str) -> String {
         });
     let has_sensitive_marker = has_sensitive_token
         || contains_windows_drive_path(&cleaned)
+        || contains_unc_path(&cleaned)
         || lower.contains("cookie:")
         || lower.contains("set-cookie")
         || lower.contains("authorization:")
+        || lower.contains("x-api-key")
         || lower.contains("auth=")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("token=")
         || lower.contains("bearer ")
         || lower.contains("<html")
         || lower.contains("<!doctype")
@@ -126,6 +131,24 @@ fn contains_windows_drive_path(s: &str) -> bool {
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_unc_path(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    for i in 0..=bytes.len() - 3 {
+        let boundary_ok = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary_ok
+            && bytes[i] == b'\\'
+            && bytes[i + 1] == b'\\'
+            && bytes[i + 2].is_ascii_alphanumeric()
         {
             return true;
         }
@@ -164,5 +187,23 @@ mod tests {
 
         let benign_url = sanitize_error_message("无法连接 https://apexranked.com 请稍后重试");
         assert!(benign_url.contains("https://apexranked.com"));
+
+        let unc_msg = sanitize_error_message("cannot read \\\\corp-fs01\\private\\als-api.key");
+        assert!(!unc_msg.contains("corp-fs01"));
+        assert!(!unc_msg.contains("private"));
+
+        let x_api_key_msg = sanitize_error_message("Header X-API-Key: apex_demo_key123 rejected");
+        assert!(!x_api_key_msg.contains("apex_demo_key123"));
+
+        let api_key_param =
+            sanitize_error_message("GET https://api.mozambiquehe.re/bridge?api_key=apex_val_1");
+        assert!(!api_key_param.contains("apex_val_1"));
+
+        let apikey_param =
+            sanitize_error_message("GET https://api.mozambiquehe.re/bridge?apikey=apex_val_2");
+        assert!(!apikey_param.contains("apex_val_2"));
+
+        let token_param = sanitize_error_message("upstream failed with token=apex_tok_short");
+        assert!(!token_param.contains("apex_tok_short"));
     }
 }

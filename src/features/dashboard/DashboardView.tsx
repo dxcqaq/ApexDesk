@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useMemo, useState } from 'react';
 
 import {
   formatDurationMmSs,
@@ -16,7 +16,6 @@ import type {
   LeaderboardEntry,
   LeaderboardPage,
   LiveLobbiesSnapshot,
-  LobbyMember,
   MapRotationSnapshot,
   Platform,
   PredatorCapSnapshot,
@@ -26,7 +25,14 @@ import { LegendAvatar } from '../../components/LegendAvatar';
 import { MapCountdown } from '../../components/MapCountdown';
 import { RankEmblem } from '../../components/RankEmblem';
 import { SafeImage } from '../../components/SafeImage';
-import { groupLobbyMembers, resolveLobbyHeat } from '../lobbies/LobbiesView';
+import { presenceDotClass, rankColor } from '../../utils/uiFormat';
+import { LobbyMemberRow } from '../lobbies/LobbyMemberRow';
+import {
+  compareLobbiesByIntensity,
+  groupLobbyMembers,
+  resolveHeatColor,
+  resolveLobbyHeat,
+} from '../lobbies/lobbyUtils';
 
 export interface DashboardViewProps {
   apiKeyStatus: ApiKeyStatus | null;
@@ -51,21 +57,7 @@ export interface DashboardViewProps {
 
 type DashboardTab = 'leaderboard' | 'lobbies' | 'recent';
 
-function rankColor(rank: number): string {
-  if (rank === 1) return '#fde047';
-  if (rank === 2) return '#e2e8f0';
-  if (rank === 3) return '#fdba74';
-  return 'var(--text-muted)';
-}
-
-function resolveHeatColor(heat: number): string {
-  if (heat >= 4) return '#fca5a5';
-  if (heat === 3) return 'var(--warn-amber)';
-  if (heat === 2) return 'var(--info-blue)';
-  return 'var(--text-muted)';
-}
-
-export function DashboardView({
+export const DashboardView = memo(function DashboardView({
   apiKeyStatus,
   predatorCap,
   rotations,
@@ -87,18 +79,20 @@ export function DashboardView({
 }: DashboardViewProps) {
   const [activeSubTab, setActiveSubTab] = useState<DashboardTab>('leaderboard');
 
-  const rankedMap = rotations.find((r) => r.mode === 'br_ranked') ?? null;
-  const pubsMap = rotations.find((r) => r.mode === 'br_pubs') ?? null;
-  const top10 = topLeaderboard?.entries.slice(0, 10) ?? [];
+  const rankedMap = useMemo(
+    () => rotations.find((r) => r.mode === 'br_ranked') ?? null,
+    [rotations],
+  );
+  const pubsMap = useMemo(
+    () => rotations.find((r) => r.mode === 'br_pubs') ?? null,
+    [rotations],
+  );
+  const top10 = useMemo(() => topLeaderboard?.entries.slice(0, 10) ?? [], [topLeaderboard]);
 
   const hotLobbies = useMemo(() => {
     const list = liveLobbies?.lobbies ?? [];
     return [...list]
-      .sort((a, b) => {
-        if (b.difficulty_heat !== a.difficulty_heat) return b.difficulty_heat - a.difficulty_heat;
-        if (b.confirmed_stacks !== a.confirmed_stacks) return b.confirmed_stacks - a.confirmed_stacks;
-        return b.pred_density - a.pred_density;
-      })
+      .sort(compareLobbiesByIntensity)
       .slice(0, 4)
       .map((lobby) => ({
         lobby,
@@ -157,77 +151,6 @@ export function DashboardView({
           </div>
         </div>
       </article>
-    );
-  }
-
-  function renderLobbyTeammateRow(member: LobbyMember, lobbyPlatform: Platform) {
-    return (
-      <button
-        key={`${member.name}-${member.profile_slug ?? member.rp}`}
-        type="button"
-        className="teammate-row"
-        onClick={() => onSelectPlayerName(member.name, lobbyPlatform, member.profile_slug)}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            minWidth: 0,
-            flex: '1 1 auto',
-          }}
-        >
-          <LegendAvatar legend={member.legend} size={28} />
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'baseline',
-              gap: 7,
-              minWidth: 0,
-              flex: '1 1 auto',
-            }}
-          >
-            {member.ladder_pos !== null && (
-              <span
-                className="num-display"
-                style={{ fontSize: 12, color: 'var(--pred-gold)', flexShrink: 0 }}
-              >
-                #{member.ladder_pos}
-              </span>
-            )}
-            <span
-              style={{
-                fontWeight: 500,
-                fontSize: 13.5,
-                color: 'var(--text-primary)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={member.name}
-            >
-              {member.name}
-            </span>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexShrink: 0 }}>
-          <span style={{ fontSize: 12, color: 'var(--text-muted)', whiteSpace: 'nowrap' }}>
-            {formatLegendName(member.legend)}
-          </span>
-          <span
-            className="num-display"
-            style={{
-              fontSize: 13.5,
-              color: 'var(--text-secondary)',
-              minWidth: 74,
-              textAlign: 'right',
-            }}
-          >
-            {formatThousands(member.rp)} RP
-          </span>
-        </div>
-      </button>
     );
   }
 
@@ -605,15 +528,7 @@ export function DashboardView({
                             }}
                           >
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                              <span
-                                className={`dot ${
-                                  entry.presence_state === 'in_match'
-                                    ? 'dot-ok'
-                                    : entry.presence_state === 'in_lobby'
-                                      ? 'dot-partial'
-                                      : 'dot-muted'
-                                }`}
-                              />
+                              <span className={`dot ${presenceDotClass(entry.presence_state)}`} />
                               <span style={{ color: 'var(--text-secondary)' }}>
                                 {presenceLabel}
                               </span>
@@ -747,7 +662,14 @@ export function DashboardView({
                             </span>
                           </div>
                           <div className="teammate-list">
-                            {sq.members.map((m) => renderLobbyTeammateRow(m, lobbyPlatform))}
+                            {sq.members.map((m) => (
+                              <LobbyMemberRow
+                                key={`${m.name}-${m.profile_slug ?? m.rp}`}
+                                member={m}
+                                platform={lobbyPlatform}
+                                onSelect={onSelectPlayerName}
+                              />
+                            ))}
                           </div>
                         </div>
                       ))}
@@ -765,7 +687,14 @@ export function DashboardView({
                             同局单排 / 未识别组队（{solos.length} 人）
                           </div>
                           <div className="teammate-list">
-                            {solos.slice(0, 6).map((m) => renderLobbyTeammateRow(m, lobbyPlatform))}
+                            {solos.slice(0, 6).map((m) => (
+                              <LobbyMemberRow
+                                key={`${m.name}-${m.profile_slug ?? m.rp}`}
+                                member={m}
+                                platform={lobbyPlatform}
+                                onSelect={onSelectPlayerName}
+                              />
+                            ))}
                           </div>
                         </div>
                       )}
@@ -842,4 +771,4 @@ export function DashboardView({
       </section>
     </div>
   );
-}
+});

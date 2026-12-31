@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import {
@@ -13,18 +13,12 @@ import {
 import type { AppError, LeaderboardEntry, LeaderboardPage, Platform } from '../../api/types';
 import { LegendAvatar } from '../../components/LegendAvatar';
 import { SafeImage } from '../../components/SafeImage';
+import { presenceDotClass, rankColor } from '../../utils/uiFormat';
 
 export interface LeaderboardViewProps {
   api: ApexDeskApi;
   onSelectPlayer: (entry: LeaderboardEntry) => void;
   onOpenExternal: () => void;
-}
-
-function rankColor(rank: number): string {
-  if (rank === 1) return '#fde047';
-  if (rank === 2) return '#e2e8f0';
-  if (rank === 3) return '#fdba74';
-  return 'var(--text-muted)';
 }
 
 function isLiveOrStacked(entry: LeaderboardEntry): boolean {
@@ -36,7 +30,125 @@ function isLiveOrStacked(entry: LeaderboardEntry): boolean {
   );
 }
 
-export function LeaderboardView({
+interface LeaderboardRowProps {
+  entry: LeaderboardEntry;
+  onSelect: (entry: LeaderboardEntry) => void;
+}
+
+const LeaderboardRow = memo(function LeaderboardRow({ entry, onSelect }: LeaderboardRowProps) {
+  const partyLabel = entry.party ? translateParty(entry.party) : '';
+  const presenceLabel = translatePresenceText(entry.presence);
+  const hasLiveSquad =
+    entry.live_squad_size !== null &&
+    entry.live_squad_size !== undefined &&
+    entry.live_squad_size >= 2;
+
+  return (
+    <tr onClick={() => onSelect(entry)}>
+      <td>
+        <span
+          className="num-display"
+          style={{
+            fontSize: 13.5,
+            color: rankColor(entry.rank),
+          }}
+        >
+          #{entry.rank}
+        </span>
+      </td>
+      <td>
+        <button
+          type="button"
+          className="lb-player-btn"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelect(entry);
+          }}
+        >
+          <SafeImage
+            src={entry.avatar_url}
+            alt=""
+            className="lb-avatar"
+            fallback={<LegendAvatar legend={entry.legend} size={34} />}
+          />
+          <div style={{ minWidth: 0 }}>
+            <div className="lb-player-name" style={{ fontWeight: 600, fontSize: 13.5 }}>
+              {entry.display_name}
+            </div>
+            <div className="hint-text">{formatTierZh(entry.tier)}</div>
+          </div>
+        </button>
+      </td>
+      <td className="col-secondary">
+        <span style={{ color: 'var(--text-primary)' }}>{formatLegendName(entry.legend)}</span>
+        {partyLabel && partyLabel !== '未记录' && (
+          <span style={{ color: 'var(--text-muted)', marginLeft: 6, fontSize: 12 }}>
+            · {partyLabel}
+          </span>
+        )}
+      </td>
+      <td className="num-col num-display">
+        {entry.last_match_delta !== null ? (
+          <span
+            className={entry.last_match_delta >= 0 ? 'rp-positive' : 'rp-negative'}
+            style={{ fontSize: 13.5 }}
+          >
+            {formatSignedRp(entry.last_match_delta)}
+          </span>
+        ) : (
+          <span className="hint-text">—</span>
+        )}
+      </td>
+      <td className="num-col num-display" style={{ fontSize: 15 }}>
+        {formatThousands(entry.rp)}
+      </td>
+      <td className="num-col">
+        {entry.delta_24h !== null ? (
+          <span className={`rp-delta-pill num-display ${entry.delta_24h >= 0 ? 'pos' : 'neg'}`}>
+            {formatSignedRp(entry.delta_24h)}
+          </span>
+        ) : (
+          <span className="hint-text">—</span>
+        )}
+      </td>
+      <td className="col-secondary">
+        <div
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 8,
+            flexWrap: 'wrap',
+            fontSize: 12,
+          }}
+        >
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+            <span className={`dot ${presenceDotClass(entry.presence_state)}`} />
+            <span style={{ color: 'var(--text-secondary)' }}>{presenceLabel}</span>
+          </span>
+          {hasLiveSquad && (
+            <span
+              className="tabular"
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                fontSize: 11.5,
+                fontWeight: 500,
+                color: 'var(--rp-pos)',
+                background: 'rgba(45, 212, 191, 0.1)',
+                padding: '1px 7px',
+                borderRadius: 5,
+              }}
+            >
+              车队中 · {entry.live_squad_size}人
+            </span>
+          )}
+        </div>
+      </td>
+    </tr>
+  );
+});
+
+export const LeaderboardView = memo(function LeaderboardView({
   api,
   onSelectPlayer,
   onOpenExternal,
@@ -49,6 +161,7 @@ export function LeaderboardView({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const deferredFilterText = useDeferredValue(filterText);
   const loadSeqRef = useRef(0);
 
   useEffect(() => {
@@ -84,31 +197,32 @@ export function LeaderboardView({
 
   const entries = useMemo(() => data?.entries ?? [], [data]);
 
-  const liveOrStackedCount = useMemo(
-    () => entries.filter(isLiveOrStacked).length,
-    [entries],
-  );
+  const liveOrStackedCount = useMemo(() => entries.filter(isLiveOrStacked).length, [entries]);
+
+  const normalizedFilter = deferredFilterText.trim().toLowerCase();
 
   const filtered = useMemo(() => {
-    const q = filterText.trim().toLowerCase();
     return entries.filter((e) => {
       if (onlyLiveOrStacked && !isLiveOrStacked(e)) {
         return false;
       }
-      if (!q) return true;
+      if (!normalizedFilter) return true;
       return (
-        e.display_name.toLowerCase().includes(q) ||
-        (e.legend ?? '').toLowerCase().includes(q) ||
-        formatLegendName(e.legend).toLowerCase().includes(q) ||
-        String(e.rank) === q
+        e.display_name.toLowerCase().includes(normalizedFilter) ||
+        (e.legend ?? '').toLowerCase().includes(normalizedFilter) ||
+        formatLegendName(e.legend).toLowerCase().includes(normalizedFilter) ||
+        String(e.rank) === normalizedFilter
       );
     });
-  }, [entries, filterText, onlyLiveOrStacked]);
+  }, [entries, normalizedFilter, onlyLiveOrStacked]);
 
   const showPodium =
-    page === 1 && !filterText.trim() && !onlyLiveOrStacked && filtered.length >= 3;
-  const podium = showPodium ? filtered.slice(0, 3) : [];
-  const tableRows = showPodium ? filtered.slice(3) : filtered;
+    page === 1 && !normalizedFilter && !onlyLiveOrStacked && filtered.length >= 3;
+  const podium = useMemo(() => (showPodium ? filtered.slice(0, 3) : []), [showPodium, filtered]);
+  const tableRows = useMemo(
+    () => (showPodium ? filtered.slice(3) : filtered),
+    [showPodium, filtered],
+  );
 
   return (
     <div className="page-stack">
@@ -278,15 +392,7 @@ export function LeaderboardView({
                       fontSize: 12,
                     }}
                   >
-                    <span
-                      className={`dot ${
-                        entry.presence_state === 'in_match'
-                          ? 'dot-ok'
-                          : entry.presence_state === 'in_lobby'
-                            ? 'dot-partial'
-                            : 'dot-muted'
-                      }`}
-                    />
+                    <span className={`dot ${presenceDotClass(entry.presence_state)}`} />
                     <span style={{ color: 'var(--text-secondary)' }}>{presenceLabel}</span>
                   </span>
                 </div>
@@ -391,7 +497,7 @@ export function LeaderboardView({
 
         {tableRows.length === 0 && !loading ? (
           <p className="hint-text" style={{ padding: '12px 0' }}>
-            {filterText.trim() || onlyLiveOrStacked
+            {normalizedFilter || onlyLiveOrStacked
               ? '当前筛选条件下没有符合的玩家，可清空关键词或关闭“仅看车队/游戏中”。'
               : '暂无排行榜记录。'}
           </p>
@@ -410,142 +516,13 @@ export function LeaderboardView({
                 </tr>
               </thead>
               <tbody>
-                {tableRows.map((entry) => {
-                  const partyLabel = entry.party ? translateParty(entry.party) : '';
-                  const presenceLabel = translatePresenceText(entry.presence);
-                  const hasLiveSquad =
-                    entry.live_squad_size !== null &&
-                    entry.live_squad_size !== undefined &&
-                    entry.live_squad_size >= 2;
-
-                  return (
-                    <tr
-                      key={`${entry.rank}-${entry.profile_slug}`}
-                      onClick={() => onSelectPlayer(entry)}
-                    >
-                      <td>
-                        <span
-                          className="num-display"
-                          style={{
-                            fontSize: 13.5,
-                            color: rankColor(entry.rank),
-                          }}
-                        >
-                          #{entry.rank}
-                        </span>
-                      </td>
-                      <td>
-                        <button
-                          type="button"
-                          className="lb-player-btn"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onSelectPlayer(entry);
-                          }}
-                        >
-                          <SafeImage
-                            src={entry.avatar_url}
-                            alt=""
-                            className="lb-avatar"
-                            fallback={<LegendAvatar legend={entry.legend} size={34} />}
-                          />
-                          <div style={{ minWidth: 0 }}>
-                            <div
-                              className="lb-player-name"
-                              style={{ fontWeight: 600, fontSize: 13.5 }}
-                            >
-                              {entry.display_name}
-                            </div>
-                            <div className="hint-text">{formatTierZh(entry.tier)}</div>
-                          </div>
-                        </button>
-                      </td>
-                      <td className="col-secondary">
-                        <span style={{ color: 'var(--text-primary)' }}>
-                          {formatLegendName(entry.legend)}
-                        </span>
-                        {partyLabel && partyLabel !== '未记录' && (
-                          <span style={{ color: 'var(--text-muted)', marginLeft: 6, fontSize: 12 }}>
-                            · {partyLabel}
-                          </span>
-                        )}
-                      </td>
-                      <td className="num-col num-display">
-                        {entry.last_match_delta !== null ? (
-                          <span
-                            className={
-                              entry.last_match_delta >= 0 ? 'rp-positive' : 'rp-negative'
-                            }
-                            style={{ fontSize: 13.5 }}
-                          >
-                            {formatSignedRp(entry.last_match_delta)}
-                          </span>
-                        ) : (
-                          <span className="hint-text">—</span>
-                        )}
-                      </td>
-                      <td className="num-col num-display" style={{ fontSize: 15 }}>
-                        {formatThousands(entry.rp)}
-                      </td>
-                      <td className="num-col">
-                        {entry.delta_24h !== null ? (
-                          <span
-                            className={`rp-delta-pill num-display ${
-                              entry.delta_24h >= 0 ? 'pos' : 'neg'
-                            }`}
-                          >
-                            {formatSignedRp(entry.delta_24h)}
-                          </span>
-                        ) : (
-                          <span className="hint-text">—</span>
-                        )}
-                      </td>
-                      <td className="col-secondary">
-                        <div
-                          style={{
-                            display: 'inline-flex',
-                            alignItems: 'center',
-                            gap: 8,
-                            flexWrap: 'wrap',
-                            fontSize: 12,
-                          }}
-                        >
-                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                            <span
-                              className={`dot ${
-                                entry.presence_state === 'in_match'
-                                  ? 'dot-ok'
-                                  : entry.presence_state === 'in_lobby'
-                                    ? 'dot-partial'
-                                    : 'dot-muted'
-                              }`}
-                            />
-                            <span style={{ color: 'var(--text-secondary)' }}>
-                              {presenceLabel}
-                            </span>
-                          </span>
-                          {hasLiveSquad && (
-                            <span
-                              className="tabular"
-                              style={{
-                                display: 'inline-flex',
-                                alignItems: 'center',
-                                fontSize: 11.5,
-                                fontWeight: 500,
-                                color: 'var(--rp-pos)',
-                                background: 'rgba(45, 212, 191, 0.1)',
-                                padding: '1px 7px',
-                                borderRadius: 5,
-                              }}
-                            >
-                              车队中 · {entry.live_squad_size}人
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {tableRows.map((entry) => (
+                  <LeaderboardRow
+                    key={`${entry.rank}-${entry.profile_slug}`}
+                    entry={entry}
+                    onSelect={onSelectPlayer}
+                  />
+                ))}
               </tbody>
             </table>
           </div>
@@ -553,4 +530,4 @@ export function LeaderboardView({
       </section>
     </div>
   );
-}
+});

@@ -1,9 +1,9 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, memo, useState } from 'react';
 
 import type { ApiKeyStatus, AppSettings, ClearScope, StorageStatus } from '../../api/types';
 import { ConfirmDialog } from '../../components/ConfirmDialog';
 
-interface SettingsViewProps {
+export interface SettingsViewProps {
   settings: AppSettings;
   apiKeyStatus: ApiKeyStatus | null;
   storageStatus: StorageStatus | null;
@@ -33,7 +33,7 @@ const SCOPE_META: Record<ClearScope, { title: string; desc: string }> = {
   },
 };
 
-export function SettingsView({
+export const SettingsView = memo(function SettingsView({
   settings,
   apiKeyStatus,
   storageStatus,
@@ -394,4 +394,4 @@ export function SettingsView({
       />
     </div>
   );
-}
+});

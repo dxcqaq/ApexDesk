@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { memo, useRef } from 'react';
 
 import {
   formatDurationMmSs,
@@ -12,12 +12,13 @@ import {
   translateTrackerLabel,
 } from '../api/legends';
 import type { RankedCard, Snapshot } from '../api/types';
+import { useModalDialog } from '../hooks/useModalDialog';
 import { LegendAvatar, resolveLegendMeta } from './LegendAvatar';
 import { SafeImage } from './SafeImage';
 
-interface MatchDrawerProps {
+export interface MatchDrawerProps {
   card: RankedCard | null;
-  snapshot: Snapshot | null;
+  snapshot?: Snapshot | null;
   onClose: () => void;
 }
 
@@ -47,17 +48,14 @@ function evidenceOriginLabel(origin: string): string {
   }
 }
 
-export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
-  useEffect(() => {
-    if (!card) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [card, onClose]);
+export const MatchDrawer = memo(function MatchDrawer({
+  card,
+  onClose,
+}: MatchDrawerProps) {
+  const dialogRef = useRef<HTMLElement | null>(null);
+  useModalDialog(card !== null, onClose, dialogRef);
 
-  if (!card || !snapshot) return null;
+  if (!card) return null;
 
   const isGain = card.rp_delta >= 0;
   const legendMeta = resolveLegendMeta(card.legend);
@@ -67,14 +65,18 @@ export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
   return (
     <div
       className="drawer-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="单局排位详情"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <aside className="drawer">
+      <aside
+        className="drawer"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="单局排位详情"
+      >
         {/* Header */}
         <div
           style={{
@@ -290,4 +292,4 @@ export function MatchDrawer({ card, snapshot, onClose }: MatchDrawerProps) {
       </aside>
     </div>
   );
-}
+});

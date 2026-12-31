@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { memo, useId, useMemo, type CSSProperties } from 'react';
 import { SafeImage } from './SafeImage';
 
 export type RankTierKey =
@@ -38,12 +38,16 @@ const ROMAN_TO_ARABIC: Record<string, number> = {
   IV: 4,
 };
 
+const ROMAN_DIVISION_RE = /(?:^|[^#\dA-Za-z])(IV|III|II|I)(?=$|[^\dA-Za-z])/i;
+const ARABIC_DIVISION_RE = /(?:^|[^#\dA-Za-z])([1-4])(?=$|[^\dA-Za-z])/;
+const UNSAFE_SVG_ID_RE = /[^a-zA-Z0-9_-]/g;
+
 function parseRankDivision(raw: string): 'I' | 'II' | 'III' | 'IV' | null {
-  const romanMatch = raw.match(/(?:^|[^#\dA-Za-z])(IV|III|II|I)(?=$|[^\dA-Za-z])/i);
+  const romanMatch = raw.match(ROMAN_DIVISION_RE);
   if (romanMatch?.[1]) {
     return romanMatch[1].toUpperCase() as 'I' | 'II' | 'III' | 'IV';
   }
-  const arabicMatch = raw.match(/(?:^|[^#\dA-Za-z])([1-4])(?=$|[^\dA-Za-z])/);
+  const arabicMatch = raw.match(ARABIC_DIVISION_RE);
   if (arabicMatch?.[1]) {
     return ARABIC_TO_ROMAN[arabicMatch[1]] ?? null;
   }
@@ -179,14 +183,14 @@ export function resolveOfficialRankImgUrl(rank: string | null | undefined): stri
   return `${OFFICIAL_RANK_ASSET_BASE}/${theme.tier}${divNum}.png`;
 }
 
-interface RankPaletteExtras {
+export interface RankPaletteExtras {
   deep: string;
   metallicMid: string;
   wingAccent: string;
   glint: string;
 }
 
-const TIER_PALETTE: Record<RankTierKey, RankPaletteExtras> = {
+export const TIER_PALETTE: Record<RankTierKey, RankPaletteExtras> = {
   predator: {
     deep: '#5c0818',
     metallicMid: '#c81d34',
@@ -255,7 +259,8 @@ export interface RankEmblemProps {
  */
 function RankEmblemFallbackSvg({ theme, size }: { theme: RankVisualTheme; size: number }) {
   const extra = TIER_PALETTE[theme.tier];
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const rawId = useId();
+  const uid = useMemo(() => rawId.replace(UNSAFE_SVG_ID_RE, ''), [rawId]);
 
   const rimGrad = `re-rim-${uid}`;
   const rimInnerGrad = `re-rim-in-${uid}`;
@@ -642,27 +647,41 @@ function RankEmblemFallbackSvg({ theme, size }: { theme: RankVisualTheme; size: 
  * Official Apex Legends in-game rank emblem (Predator skull-wings, Master, Diamond..Rookie PNG)
  * powered by `api.mozambiquehe.re/assets/ranks/`, with graceful offline vector fallback.
  */
-export function RankEmblem({ rank, imgUrl, size = 48 }: RankEmblemProps) {
-  const theme = resolveRankTheme(rank);
+export const RankEmblem = memo(function RankEmblem({
+  rank,
+  imgUrl,
+  size = 48,
+}: RankEmblemProps) {
+  const theme = useMemo(() => resolveRankTheme(rank), [rank]);
   const normalizedImgUrl = imgUrl?.trim() || null;
   const derivedUrl = resolveOfficialRankImgUrl(rank);
   const primaryUrl = normalizedImgUrl || derivedUrl;
   const secondaryUrl =
     normalizedImgUrl && derivedUrl && normalizedImgUrl !== derivedUrl ? derivedUrl : undefined;
 
+  const imgStyle = useMemo<CSSProperties>(
+    () => ({
+      width: size,
+      height: size,
+      objectFit: 'contain',
+      flexShrink: 0,
+      filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.45))',
+    }),
+    [size],
+  );
+
+  const fallbackNode = useMemo(
+    () => <RankEmblemFallbackSvg theme={theme} size={size} />,
+    [theme, size],
+  );
+
   return (
     <SafeImage
       src={primaryUrl}
       fallbackSrc={secondaryUrl}
       alt=""
-      style={{
-        width: size,
-        height: size,
-        objectFit: 'contain',
-        flexShrink: 0,
-        filter: 'drop-shadow(0 4px 12px rgba(0,0,0,0.45))',
-      }}
-      fallback={<RankEmblemFallbackSvg theme={theme} size={size} />}
+      style={imgStyle}
+      fallback={fallbackNode}
     />
   );
-}
+});

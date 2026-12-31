@@ -1,9 +1,11 @@
+import { memo } from 'react';
+
 import { formatLocalDateTime, formatThousands } from '../../api/legends';
 import type { CachedSnapshotSummary, RecentQueryEntry } from '../../api/types';
 import { RankEmblem } from '../../components/RankEmblem';
 import { SafeImage } from '../../components/SafeImage';
 
-interface HistoryViewProps {
+export interface HistoryViewProps {
   recent: RecentQueryEntry[];
   cachedSnapshots: CachedSnapshotSummary[];
   onOpenRecent: (entry: RecentQueryEntry) => void;
@@ -23,7 +25,7 @@ function nsTag(ns: CachedSnapshotSummary['namespace']): string {
   }
 }
 
-export function HistoryView({
+export const HistoryView = memo(function HistoryView({
   recent,
   cachedSnapshots,
   onOpenRecent,
@@ -55,7 +57,9 @@ export function HistoryView({
               borderTop: '1px solid var(--border-subtle)',
             }}
           >
-            <p className="hint-text">暂无最近查询记录。在顶部搜索框查询玩家或点击猎杀榜条目后将自动记录。</p>
+            <p className="hint-text">
+              暂无最近查询记录。在顶部搜索框查询玩家或点击猎杀榜条目后将自动记录。
+            </p>
           </div>
         ) : (
           <div className="table-wrap">
@@ -72,10 +76,7 @@ export function HistoryView({
               </thead>
               <tbody>
                 {recent.map((item) => (
-                  <tr
-                    key={item.id}
-                    onClick={() => onOpenRecent(item)}
-                  >
+                  <tr key={item.id} onClick={() => onOpenRecent(item)}>
                     <td>
                       <div className="legend-cell" style={{ gap: 11 }}>
                         <div
@@ -100,7 +101,14 @@ export function HistoryView({
                           />
                         </div>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, flexWrap: 'wrap' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'baseline',
+                              gap: 7,
+                              flexWrap: 'wrap',
+                            }}
+                          >
                             <strong style={{ fontSize: 13.5, fontWeight: 600 }}>
                               {item.display_name}
                             </strong>
@@ -146,7 +154,10 @@ export function HistoryView({
                     <td className="num-col tabular num-display" style={{ fontWeight: 600 }}>
                       {formatThousands(item.current_rp)}
                     </td>
-                    <td className="col-secondary tabular" style={{ color: 'var(--text-secondary)' }}>
+                    <td
+                      className="col-secondary tabular"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
                       {formatLocalDateTime(item.last_used_utc)}
                     </td>
                     <td className="num-col" onClick={(e) => e.stopPropagation()}>
@@ -222,7 +233,14 @@ export function HistoryView({
                       <div className="legend-cell" style={{ gap: 11 }}>
                         <RankEmblem rank={s.rank} size={30} />
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ display: 'flex', alignItems: 'baseline', gap: 7, flexWrap: 'wrap' }}>
+                          <div
+                            style={{
+                              display: 'flex',
+                              alignItems: 'baseline',
+                              gap: 7,
+                              flexWrap: 'wrap',
+                            }}
+                          >
                             <strong style={{ fontSize: 13.5, fontWeight: 600 }}>
                               {s.display_name}
                             </strong>
@@ -277,7 +295,10 @@ export function HistoryView({
                       </strong>
                     </td>
                     <td className="num-col tabular">{s.card_count} 条</td>
-                    <td className="col-secondary tabular" style={{ color: 'var(--text-secondary)' }}>
+                    <td
+                      className="col-secondary tabular"
+                      style={{ color: 'var(--text-secondary)' }}
+                    >
                       {formatLocalDateTime(s.updated_at_utc)}
                     </td>
                     <td className="num-col" onClick={(e) => e.stopPropagation()}>
@@ -298,4 +319,4 @@ export function HistoryView({
       </section>
     </div>
   );
-}
+});

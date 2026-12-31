@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import type { RotationStatus } from '../api/types';
 
 export interface MapCountdownProps {
@@ -25,7 +25,7 @@ function formatCountdown(remainingMs: number): string {
  * - Runs `setInterval` only when `endUtc` is finite and unexpired.
  * - Automatically pauses when `document.hidden` and resyncs immediately on `visibilitychange`.
  */
-export function MapCountdown({
+export const MapCountdown = memo(function MapCountdown({
   startUtc,
   endUtc,
   status,
@@ -213,4 +213,4 @@ export function MapCountdown({
       )}
     </div>
   );
-}
+});

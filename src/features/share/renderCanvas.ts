@@ -1,7 +1,7 @@
 import type { ShareReport } from '../../api/types';
 import {
   resolveRankTheme,
-  type RankTierKey,
+  TIER_PALETTE,
   type RankVisualTheme,
 } from '../../components/RankEmblem';
 
@@ -12,36 +12,37 @@ const FONT_UI =
   '"Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
 const FONT_DISPLAY =
   '"Bahnschrift", "Segoe UI Variable Display", "Segoe UI", sans-serif';
-
-interface TierShieldPalette {
-  deep: string;
-  mid: string;
-  wing: string;
-}
-
-const SHIELD_PALETTE: Record<RankTierKey, TierShieldPalette> = {
-  predator: { deep: '#5c0818', mid: '#d91e36', wing: '#fb7185' },
-  master: { deep: '#3b0f6b', mid: '#9333ea', wing: '#d8b4fe' },
-  diamond: { deep: '#112e68', mid: '#2563eb', wing: '#93c5fd' },
-  platinum: { deep: '#0b4456', mid: '#0891b2', wing: '#67e8f9' },
-  gold: { deep: '#5f3a0a', mid: '#d97706', wing: '#fcd34d' },
-  silver: { deep: '#334155', mid: '#94a3b8', wing: '#e2e8f0' },
-  bronze: { deep: '#542710', mid: '#b45309', wing: '#fdba74' },
-  rookie: { deep: '#232c3d', mid: '#64748b', wing: '#cbd5e1' },
-  unranked: { deep: '#1c2330', mid: '#475569', wing: '#94a3b8' },
-};
+const MAX_ORIGIN_BADGE_W = 360;
+const ORIGIN_BADGE_PADDING_W = 38;
+const MAX_ORIGIN_BADGE_TEXT_W = MAX_ORIGIN_BADGE_W - ORIGIN_BADGE_PADDING_W;
 
 function truncateForCanvas(
   ctx: CanvasRenderingContext2D,
   text: string,
   maxWidth: number,
 ): string {
+  if (maxWidth <= 0) return '…';
   if (ctx.measureText(text).width <= maxWidth) return text;
-  let cut = text;
-  while (cut.length > 1 && ctx.measureText(`${cut}…`).width > maxWidth) {
-    cut = cut.slice(0, -1);
+
+  const chars = Array.from(text);
+  if (chars.length <= 1) return '…';
+
+  let lo = 1;
+  let hi = chars.length - 1;
+  let best = 0;
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = `${chars.slice(0, mid).join('')}…`;
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return `${cut}…`;
+
+  return best > 0 ? `${chars.slice(0, best).join('')}…` : '…';
 }
 
 function drawRoundedRect(
@@ -243,7 +244,7 @@ function drawCanvasRankShield(
   cy: number,
   theme: RankVisualTheme,
 ): void {
-  const palette = SHIELD_PALETTE[theme.tier];
+  const palette = TIER_PALETTE[theme.tier];
   const scale = 1.48;
   const pt = (x: number, y: number): readonly [number, number] => [
     (x - 32) * scale,
@@ -252,6 +253,8 @@ function drawCanvasRankShield(
 
   ctx.save();
   ctx.translate(cx, cy);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
 
   // Soft ambient tier halo behind crest
   if (typeof ctx.createRadialGradient === 'function') {
@@ -284,7 +287,7 @@ function drawCanvasRankShield(
     tracePolygon(ctx, rightWing);
     ctx.fill();
 
-    ctx.fillStyle = palette.mid;
+    ctx.fillStyle = palette.metallicMid;
     tracePolygon(ctx, [pt(10, 27), pt(4, 30.5), pt(11, 40), pt(16, 37)]);
     ctx.fill();
     tracePolygon(ctx, [pt(54, 27), pt(60, 30.5), pt(53, 40), pt(48, 37)]);
@@ -316,7 +319,7 @@ function drawCanvasRankShield(
     tracePolygon(ctx, [pt(32, 2.5), pt(36, 9), pt(32, 7.2), pt(28, 9)]);
     ctx.fill();
   } else if (theme.tier === 'diamond' || theme.tier === 'platinum') {
-    ctx.fillStyle = palette.mid;
+    ctx.fillStyle = palette.metallicMid;
     ctx.globalAlpha = 0.82;
     tracePolygon(ctx, [pt(12, 18), pt(5.5, 15.5), pt(9, 27), pt(14, 28)]);
     ctx.fill();
@@ -407,7 +410,7 @@ function drawCanvasRankShield(
       [0, '#ffffff'],
       [0.26, theme.secondary],
       [0.74, theme.primary],
-      [1, palette.mid],
+      [1, palette.metallicMid],
     ],
     theme.secondary,
   );
@@ -419,7 +422,7 @@ function drawCanvasRankShield(
     26,
     [
       [0, theme.primary],
-      [0.6, palette.mid],
+      [0.6, palette.metallicMid],
       [1, palette.deep],
     ],
     theme.primary,
@@ -452,7 +455,7 @@ function drawCanvasRankShield(
 
     // Side armored wing shoulders
     tracePolygon(ctx, [pt(18.2, 21.5), pt(24.5, 26.8), pt(21.5, 33), pt(16.2, 26)]);
-    ctx.fillStyle = palette.wing;
+    ctx.fillStyle = palette.wingAccent;
     ctx.globalAlpha = 0.82;
     ctx.fill();
     tracePolygon(ctx, [pt(45.8, 21.5), pt(39.5, 26.8), pt(42.5, 33), pt(47.8, 26)]);
@@ -652,9 +655,9 @@ export function drawShareCardCanvas(
   // Borderless soft-tinted origin tag (ZERO harsh pill border)
   const originStyle = resolveOriginTagStyle(report.origin_badge);
   ctx.font = `500 14.5px ${FONT_UI}`;
-  const badgeText = report.origin_badge;
-  const badgeTextW = ctx.measureText(badgeText).width;
-  const badgeW = badgeTextW + 38;
+  const badgeText = truncateForCanvas(ctx, report.origin_badge, MAX_ORIGIN_BADGE_TEXT_W);
+  const badgeTextW = Math.min(MAX_ORIGIN_BADGE_TEXT_W, ctx.measureText(badgeText).width);
+  const badgeW = badgeTextW + ORIGIN_BADGE_PADDING_W;
   const badgeH = 32;
   const badgeX = contentX + contentW - badgeW;
   const badgeY = 75;
@@ -787,8 +790,9 @@ export function drawShareCardCanvas(
       fontSize -= 2;
       ctx.font = `600 ${fontSize}px ${FONT_DISPLAY}`;
     }
+    const fittedValue = truncateForCanvas(ctx, col.value, maxCellW);
     ctx.fillStyle = col.color;
-    ctx.fillText(col.value, cellX + padX, stripY + 130);
+    ctx.fillText(fittedValue, cellX + padX, stripY + 130);
 
     // Clean Chinese sub-label
     ctx.fillStyle = '#646f84';

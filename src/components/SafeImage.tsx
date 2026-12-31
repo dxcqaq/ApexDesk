@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 
 export interface SafeImageProps {
   src: string | null | undefined;
@@ -12,6 +12,7 @@ export interface SafeImageProps {
 type ImageStage = 'primary' | 'secondary' | 'failed';
 
 const IS_JSDOM = typeof navigator !== 'undefined' && /jsdom/i.test(navigator.userAgent);
+const HIDDEN_IMG_STYLE: CSSProperties = { opacity: 0 };
 
 function resolveInitialStage(
   src: string | null | undefined,
@@ -38,7 +39,7 @@ function resolveUrlForStage(
  *   once loaded, preserving CSS hover zoom on `.map-card-img` and `.legend-portrait-stage img`.
  * - Starts loaded in JSDOM so tests see images immediately.
  */
-export function SafeImage({
+export const SafeImage = memo(function SafeImage({
   src,
   fallbackSrc,
   alt,
@@ -97,16 +98,11 @@ export function SafeImage({
     .filter(Boolean)
     .join(' ');
 
-  const mergedStyle: CSSProperties = currentLoaded
-    ? {
-        imageRendering: '-webkit-optimize-contrast' as CSSProperties['imageRendering'],
-        ...style,
-      }
-    : {
-        imageRendering: '-webkit-optimize-contrast' as CSSProperties['imageRendering'],
-        ...style,
-        opacity: 0,
-      };
+  const mergedStyle: CSSProperties | undefined = currentLoaded
+    ? style
+    : style
+      ? { ...style, opacity: 0 }
+      : HIDDEN_IMG_STYLE;
 
   return (
     <img
@@ -128,4 +124,4 @@ export function SafeImage({
       }}
     />
   );
-}
+});

@@ -1,36 +1,40 @@
 use std::collections::HashMap;
+use std::future::Future;
+use std::hash::Hash;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use tokio::sync::broadcast;
 
 use crate::domain::{
-    AppSettings, CachedSnapshotSummary, ClearResult, ClearScope, DataMode, DataNamespace, History,
-    ImportConfirmRequest, ImportPreviewRequest, ImportPreviewResult, LeaderboardPage,
-    LiveLobbiesSnapshot, LookupKind, LookupRequest, MapRotationSnapshot, Platform, PlayerCandidate,
-    PredatorCapSnapshot, ProviderHealth, ProviderHealthState, RecentQueryEntry, RotationMode,
-    SearchSuggestion, ServerStatusSnapshot, ShareReport, ShareReportRequest, Snapshot, SourceId,
-    SquadStatus, MAX_QUERY_CHARS,
+    encode_path_segment, validate_apexranked_slug, AppSettings, CachedSnapshotSummary, ClearResult,
+    ClearScope, DataMode, DataNamespace, History, ImportConfirmRequest, ImportPreviewRequest,
+    ImportPreviewResult, LeaderboardPage, LiveLobbiesSnapshot, LookupKind, LookupRequest,
+    MapRotationSnapshot, Platform, PlayerCandidate, PredatorCapSnapshot, ProviderHealth,
+    ProviderHealthState, RecentQueryEntry, RotationMode, SearchSuggestion, ServerStatusSnapshot,
+    ShareReport, ShareReportRequest, Snapshot, SourceId, SquadStatus, MAX_QUERY_CHARS,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::key_store::{ApiKeyStatus, ApiKeyStore};
 use crate::metrics::build_share_report;
-use crate::providers::als::fetch_als_snapshot;
+use crate::providers::als::{build_als_url, parse_als_html};
 use crate::providers::als_api::{
     fetch_all_rotations_api, fetch_bridge_snapshot, fetch_predator_cap, fetch_server_status,
 };
 use crate::providers::fixture::FixtureProvider;
 use crate::providers::import::{build_manual_snapshot, preview_import};
 use crate::providers::leaderboard::{
-    fetch_leaderboard_page, fetch_leaderboard_player_profile, fetch_live_lobbies,
-    find_live_squad_for_player, search_apexranked_players,
+    fetch_live_lobbies, find_live_squad_for_player, parse_apexranked_leaderboard_html,
+    parse_apexranked_player_html, search_apexranked_players, APEXRANKED_ORIGIN,
 };
-use crate::providers::maps::{fetch_all_rotations_html, fetch_map_rotation};
-use crate::providers::{HttpTransport, SafeHttpClient, CACHE_TTL_SECS};
+use crate::providers::maps::{
+    parse_als_all_rotations_html, parse_als_current_map_html, ALS_CURRENT_MAP_URL,
+};
+use crate::providers::{
+    is_verification_interstitial, HttpTransport, SafeHttpClient, CACHE_TTL_SECS,
+};
 use crate::store::Store;
-
-type InFlightResult = Result<Snapshot, AppError>;
 
 const MAX_LIVE_CACHE_ENTRIES: usize = 64;
 const LEADERBOARD_CACHE_TTL_SECS: u64 = 120;
@@ -41,32 +45,127 @@ fn lock_unpoisoned<T>(mutex: &StdMutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-struct InFlightGuard<'a> {
-    in_flight: &'a StdMutex<HashMap<String, broadcast::Sender<InFlightResult>>>,
-    key: String,
-    tx: Option<broadcast::Sender<InFlightResult>>,
+fn validate_request_id(raw: &str) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input("请求标识无效，请重试。"));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 64 {
+        return Err(AppError::invalid_input("请求标识无效，请重试。"));
+    }
+    Ok(trimmed.to_string())
 }
 
-impl<'a> InFlightGuard<'a> {
-    fn complete(mut self, result: &InFlightResult) {
+fn apexranked_platform_param(platform: Platform) -> Result<&'static str, AppError> {
+    match platform {
+        Platform::Pc => Ok("PC"),
+        Platform::Ps4 => Ok("PS4"),
+        Platform::X1 => Ok("X1"),
+        Platform::Switch => Err(AppError::invalid_input(
+            "ApexRanked 暂不支持 Switch 平台榜单与实时大厅，请切换至 PC / PS4 / X1。",
+        )),
+    }
+}
+
+type SharedFlightResult<V> = Result<Arc<V>, AppError>;
+
+struct SingleFlightGuard<'a, K: Eq + Hash + Clone, V> {
+    flights: &'a StdMutex<HashMap<K, broadcast::Sender<SharedFlightResult<V>>>>,
+    key: K,
+    tx: Option<broadcast::Sender<SharedFlightResult<V>>>,
+}
+
+impl<K: Eq + Hash + Clone, V> SingleFlightGuard<'_, K, V> {
+    fn complete(mut self, result: &SharedFlightResult<V>) {
         if let Some(tx) = self.tx.take() {
             {
-                let mut map = lock_unpoisoned(self.in_flight);
+                let mut map = lock_unpoisoned(self.flights);
                 map.remove(&self.key);
             }
-            let _ = tx.send(result.clone());
+            // Skip cloning the Result when no concurrent subscribers are waiting.
+            if tx.receiver_count() > 0 {
+                let _ = tx.send(result.clone());
+            }
         }
     }
 }
 
-impl Drop for InFlightGuard<'_> {
+impl<K: Eq + Hash + Clone, V> Drop for SingleFlightGuard<'_, K, V> {
     fn drop(&mut self) {
         if self.tx.take().is_some() {
-            let mut map = lock_unpoisoned(self.in_flight);
+            let mut map = lock_unpoisoned(self.flights);
             map.remove(&self.key);
         }
     }
 }
+
+enum FlightRole<'a, K: Eq + Hash + Clone, V> {
+    Leader(SingleFlightGuard<'a, K, V>),
+    Follower(broadcast::Receiver<SharedFlightResult<V>>),
+}
+
+struct SingleFlight<K: Eq + Hash + Clone, V> {
+    flights: StdMutex<HashMap<K, broadcast::Sender<SharedFlightResult<V>>>>,
+}
+
+impl<K: Eq + Hash + Clone, V> SingleFlight<K, V> {
+    fn new() -> Self {
+        Self {
+            flights: StdMutex::new(HashMap::new()),
+        }
+    }
+
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        lock_unpoisoned(&self.flights).is_empty()
+    }
+
+    #[cfg(test)]
+    fn receiver_count(&self, key: &K) -> usize {
+        lock_unpoisoned(&self.flights)
+            .get(key)
+            .map_or(0, broadcast::Sender::receiver_count)
+    }
+
+    fn enter(&self, key: K) -> FlightRole<'_, K, V> {
+        let mut map = lock_unpoisoned(&self.flights);
+        if let Some(existing_tx) = map.get(&key) {
+            FlightRole::Follower(existing_tx.subscribe())
+        } else {
+            let (tx, _) = broadcast::channel(16);
+            map.insert(key.clone(), tx.clone());
+            FlightRole::Leader(SingleFlightGuard {
+                flights: &self.flights,
+                key,
+                tx: Some(tx),
+            })
+        }
+    }
+
+    async fn run<F, Fut>(&self, key: K, work: F) -> SharedFlightResult<V>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = SharedFlightResult<V>>,
+    {
+        match self.enter(key) {
+            FlightRole::Follower(mut rx) => match rx.recv().await {
+                Ok(res) => res,
+                Err(_) => Err(AppError::new(
+                    ErrorCode::Offline,
+                    "合并请求已中止，请重新查询。",
+                )),
+            },
+            FlightRole::Leader(guard) => {
+                let result = work().await;
+                guard.complete(&result);
+                result
+            }
+        }
+    }
+}
+
+type TimedCache<K, V> = StdMutex<HashMap<K, (Instant, Arc<V>)>>;
+type TimedOptionCache<V> = StdMutex<Option<(Instant, Arc<V>)>>;
 
 pub struct ApexDeskService {
     pub store: Arc<Store>,
@@ -74,14 +173,19 @@ pub struct ApexDeskService {
     pub fixture: Arc<FixtureProvider>,
     pub transport: Arc<dyn HttpTransport>,
     pub safe_http: Option<Arc<SafeHttpClient>>,
-    live_cache: StdMutex<HashMap<String, (Instant, Snapshot)>>,
-    rotation_cache: StdMutex<HashMap<RotationMode, (Instant, MapRotationSnapshot)>>,
-    all_rotations_cache: StdMutex<Option<(Instant, Vec<MapRotationSnapshot>)>>,
-    predator_cache: StdMutex<Option<(Instant, PredatorCapSnapshot)>>,
-    leaderboard_cache: StdMutex<HashMap<(Platform, u32), (Instant, LeaderboardPage)>>,
-    lobbies_cache: StdMutex<HashMap<Platform, (Instant, LiveLobbiesSnapshot)>>,
-    servers_cache: StdMutex<Option<(Instant, ServerStatusSnapshot)>>,
-    in_flight: StdMutex<HashMap<String, broadcast::Sender<InFlightResult>>>,
+    live_cache: TimedCache<String, Snapshot>,
+    rotation_cache: TimedCache<RotationMode, MapRotationSnapshot>,
+    all_rotations_cache: TimedOptionCache<Vec<MapRotationSnapshot>>,
+    predator_cache: TimedOptionCache<PredatorCapSnapshot>,
+    leaderboard_cache: TimedCache<(Platform, u32), LeaderboardPage>,
+    lobbies_cache: TimedCache<Platform, LiveLobbiesSnapshot>,
+    servers_cache: TimedOptionCache<ServerStatusSnapshot>,
+    in_flight: SingleFlight<String, Snapshot>,
+    lobbies_flight: SingleFlight<Platform, LiveLobbiesSnapshot>,
+    predator_flight: SingleFlight<(), PredatorCapSnapshot>,
+    leaderboard_flight: SingleFlight<(Platform, u32), LeaderboardPage>,
+    all_rotations_flight: SingleFlight<(), Vec<MapRotationSnapshot>>,
+    servers_flight: SingleFlight<(), ServerStatusSnapshot>,
 }
 
 impl ApexDeskService {
@@ -102,7 +206,12 @@ impl ApexDeskService {
             leaderboard_cache: StdMutex::new(HashMap::new()),
             lobbies_cache: StdMutex::new(HashMap::new()),
             servers_cache: StdMutex::new(None),
-            in_flight: StdMutex::new(HashMap::new()),
+            in_flight: SingleFlight::new(),
+            lobbies_flight: SingleFlight::new(),
+            predator_flight: SingleFlight::new(),
+            leaderboard_flight: SingleFlight::new(),
+            all_rotations_flight: SingleFlight::new(),
+            servers_flight: SingleFlight::new(),
         })
     }
 
@@ -124,7 +233,12 @@ impl ApexDeskService {
             leaderboard_cache: StdMutex::new(HashMap::new()),
             lobbies_cache: StdMutex::new(HashMap::new()),
             servers_cache: StdMutex::new(None),
-            in_flight: StdMutex::new(HashMap::new()),
+            in_flight: SingleFlight::new(),
+            lobbies_flight: SingleFlight::new(),
+            predator_flight: SingleFlight::new(),
+            leaderboard_flight: SingleFlight::new(),
+            all_rotations_flight: SingleFlight::new(),
+            servers_flight: SingleFlight::new(),
         })
     }
 
@@ -137,7 +251,7 @@ impl ApexDeskService {
         lock_unpoisoned(&self.servers_cache).take();
     }
 
-    fn insert_live_cache(&self, key: String, snap: Snapshot) {
+    fn insert_live_cache(&self, key: String, snap: Arc<Snapshot>) {
         let mut guard = lock_unpoisoned(&self.live_cache);
         let ttl = Duration::from_secs(CACHE_TTL_SECS);
         guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
@@ -177,12 +291,231 @@ impl ApexDeskService {
         Ok(status)
     }
 
+    async fn fetch_als_snapshot_offloaded(
+        &self,
+        req: &LookupRequest,
+    ) -> Result<Snapshot, AppError> {
+        let url = build_als_url(req);
+        let resp = self.transport.get(&url).await?;
+        match resp.status {
+            429 => {
+                return Err(AppError::rate_limited(
+                    match resp.retry_after_s {
+                        Some(s) => {
+                            format!("Apex Legends Status 触发限流（HTTP 429），请在 {s} 秒后重试。")
+                        }
+                        None => {
+                            "Apex Legends Status 触发限流（HTTP 429），请稍后重试或直接打开原站。"
+                                .into()
+                        }
+                    },
+                    resp.retry_after_s,
+                ));
+            }
+            401 | 403 => {
+                return Err(AppError::new(
+                    ErrorCode::VerificationRequired,
+                    format!(
+                        "Apex Legends Status 拒绝访问（HTTP {}），来源暂时限制查询，请打开原站查看。",
+                        resp.status
+                    ),
+                ));
+            }
+            404 => {
+                return Err(AppError::not_found(format!(
+                    "未在 Apex Legends Status 找到该 {} 玩家，请核对编号、平台或资料可见性。",
+                    req.platform.as_str()
+                )));
+            }
+            s if s >= 500 => {
+                return Err(AppError::new(
+                    ErrorCode::SourceChanged,
+                    format!("Apex Legends Status 暂时返回服务端异常（HTTP {s}），请稍后重试。"),
+                ));
+            }
+            _ => {}
+        }
+
+        let fetched_at = Utc::now().to_rfc3339();
+        let req_owned = req.clone();
+        let body = resp.body;
+        tokio::task::spawn_blocking(move || parse_als_html(&body, &req_owned, &url, &fetched_at))
+            .await
+            .map_err(|_| AppError::new(ErrorCode::SourceChanged, "解析 ALS 档案页面任务异常。"))?
+    }
+
+    async fn fetch_leaderboard_page_offloaded(
+        &self,
+        platform: Platform,
+        page: u32,
+    ) -> Result<LeaderboardPage, AppError> {
+        let clamped_page = page.clamp(1, 15);
+        let plat = apexranked_platform_param(platform)?;
+        let url = if clamped_page == 1 {
+            format!("{APEXRANKED_ORIGIN}/?platform={plat}")
+        } else {
+            format!("{APEXRANKED_ORIGIN}/?platform={plat}&page={clamped_page}")
+        };
+
+        let resp = self.transport.get(&url).await?;
+        if resp.status == 429 {
+            return Err(AppError::rate_limited(
+                "猎杀榜来源限流，请稍后再试。",
+                resp.retry_after_s,
+            ));
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(AppError::new(
+                ErrorCode::VerificationRequired,
+                "猎杀榜来源返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
+            ));
+        }
+        if resp.status >= 400 {
+            return Err(AppError::new(
+                ErrorCode::SourceChanged,
+                format!("获取猎杀排行榜失败（HTTP {}）。", resp.status),
+            ));
+        }
+
+        let fetched_at = Utc::now().to_rfc3339();
+        let body = resp.body;
+        tokio::task::spawn_blocking(move || {
+            if is_verification_interstitial(&body) {
+                return Err(AppError::new(
+                    ErrorCode::VerificationRequired,
+                    "猎杀榜来源返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
+                ));
+            }
+            parse_apexranked_leaderboard_html(&body, platform, clamped_page, &url, &fetched_at)
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCode::SourceChanged, "解析猎杀排行榜页面任务异常。"))?
+    }
+
+    async fn fetch_leaderboard_player_profile_offloaded(
+        &self,
+        profile_slug: &str,
+        platform: Platform,
+        request_id: &str,
+    ) -> Result<Snapshot, AppError> {
+        apexranked_platform_param(platform)?;
+        let cleaned = validate_apexranked_slug(profile_slug)
+            .map_err(|_| AppError::invalid_input("猎杀榜玩家标识无效。"))?;
+        let encoded = encode_path_segment(cleaned);
+        let url = format!("{APEXRANKED_ORIGIN}/{encoded}");
+
+        let resp = self.transport.get(&url).await?;
+        if resp.status == 404 {
+            return Err(AppError::not_found("未找到该猎杀榜玩家页面。"));
+        }
+        if resp.status == 429 {
+            return Err(AppError::rate_limited(
+                "请求过于频繁，请稍后再试。",
+                resp.retry_after_s,
+            ));
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(AppError::new(
+                ErrorCode::VerificationRequired,
+                "猎杀榜玩家页返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
+            ));
+        }
+        if resp.status >= 400 {
+            return Err(AppError::new(
+                ErrorCode::SourceChanged,
+                format!("读取猎杀玩家档案失败（HTTP {}）。", resp.status),
+            ));
+        }
+
+        let fetched_at = Utc::now().to_rfc3339();
+        let body = resp.body;
+        let cleaned_owned = cleaned.to_string();
+        let req_id_owned = request_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            if is_verification_interstitial(&body) {
+                return Err(AppError::new(
+                    ErrorCode::VerificationRequired,
+                    "猎杀榜玩家页返回安全验证或访问限制，请稍后重试或直接打开原站查看。",
+                ));
+            }
+            parse_apexranked_player_html(
+                &body,
+                &cleaned_owned,
+                platform,
+                &url,
+                &fetched_at,
+                &req_id_owned,
+            )
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCode::SourceChanged, "解析猎杀玩家页面任务异常。"))?
+    }
+
+    async fn fetch_current_map_html_body(&self) -> Result<String, AppError> {
+        let resp = self.transport.get(ALS_CURRENT_MAP_URL).await?;
+        if resp.status == 429 {
+            return Err(AppError::rate_limited(
+                "地图来源触发限流（HTTP 429），请稍后重试或直接打开原站查看。",
+                resp.retry_after_s,
+            ));
+        }
+        if resp.status == 401 || resp.status == 403 {
+            return Err(AppError::new(
+                ErrorCode::VerificationRequired,
+                "地图来源返回验证或访问限制，请打开原站查看当前轮换。",
+            ));
+        }
+        if resp.status >= 400 {
+            return Err(AppError::new(
+                ErrorCode::SourceChanged,
+                format!("地图来源返回异常状态（HTTP {}）。", resp.status),
+            ));
+        }
+        Ok(resp.body)
+    }
+
+    async fn fetch_all_rotations_html_offloaded(
+        &self,
+        now_utc: DateTime<Utc>,
+    ) -> Result<Vec<MapRotationSnapshot>, AppError> {
+        let body = self.fetch_current_map_html_body().await?;
+        tokio::task::spawn_blocking(move || {
+            if is_verification_interstitial(&body) {
+                return Err(AppError::new(
+                    ErrorCode::VerificationRequired,
+                    "地图来源返回验证或访问限制，请打开原站查看当前轮换。",
+                ));
+            }
+            Ok(parse_als_all_rotations_html(&body, now_utc))
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCode::SourceChanged, "解析地图轮换页面任务异常。"))?
+    }
+
+    async fn fetch_map_rotation_offloaded(
+        &self,
+        mode: RotationMode,
+        now_utc: DateTime<Utc>,
+    ) -> Result<MapRotationSnapshot, AppError> {
+        let body = self.fetch_current_map_html_body().await?;
+        tokio::task::spawn_blocking(move || {
+            if is_verification_interstitial(&body) {
+                return Err(AppError::new(
+                    ErrorCode::VerificationRequired,
+                    "地图来源返回验证或访问限制，请打开原站查看当前轮换。",
+                ));
+            }
+            Ok(parse_als_current_map_html(&body, mode, now_utc))
+        })
+        .await
+        .map_err(|_| AppError::new(ErrorCode::SourceChanged, "解析地图轮换页面任务异常。"))?
+    }
+
     pub async fn lookup_player(&self, raw_req: LookupRequest) -> Result<Snapshot, AppError> {
         let req = raw_req.validate_and_normalize()?;
 
         if req.mode == DataMode::Sample {
-            let snap = self.fixture.lookup(&req)?;
-            return Ok(snap);
+            return self.fixture.lookup(&req);
         }
 
         let dedup_key = format!(
@@ -197,63 +530,48 @@ impl ApexDeskService {
                 let cache_guard = lock_unpoisoned(&self.live_cache);
                 cache_guard.get(&dedup_key).and_then(|(stored_at, cached)| {
                     if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        let mut hit = cached.clone();
-                        hit.request_id = req.request_id.clone();
-                        Some(hit)
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
                 })
             };
-            if let Some(hit) = hit_opt {
+            if let Some(cached_arc) = hit_opt {
+                let mut hit = (*cached_arc).clone();
+                hit.request_id = req.request_id;
                 return Ok(hit);
             }
         }
 
-        let (rx_opt, guard_opt) = {
-            let mut map = lock_unpoisoned(&self.in_flight);
-            if let Some(existing_tx) = map.get(&dedup_key) {
-                (Some(existing_tx.subscribe()), None)
-            } else {
-                let (tx, _) = broadcast::channel(8);
-                map.insert(dedup_key.clone(), tx.clone());
-                let guard = InFlightGuard {
-                    in_flight: &self.in_flight,
-                    key: dedup_key.clone(),
-                    tx: Some(tx),
-                };
-                (None, Some(guard))
+        let req_ref = &req;
+        let key_ref = dedup_key.as_str();
+        let result = self
+            .in_flight
+            .run(dedup_key.clone(), move || async move {
+                self.execute_live_lookup(req_ref, key_ref).await
+            })
+            .await;
+
+        match result {
+            Ok(snap_arc) => {
+                let mut snap = (*snap_arc).clone();
+                snap.request_id = req.request_id;
+                Ok(snap)
             }
-        };
-
-        if let Some(mut rx) = rx_opt {
-            return match rx.recv().await {
-                Ok(Ok(mut snap)) => {
-                    snap.request_id = req.request_id.clone();
-                    Ok(snap)
+            Err(mut err) => {
+                if let Some(ref mut fb) = err.cached_fallback {
+                    fb.request_id = req.request_id;
                 }
-                Ok(Err(err)) => Err(err),
-                Err(_) => Err(AppError::new(
-                    ErrorCode::Offline,
-                    "合并请求已中止，请重新查询。",
-                )),
-            };
+                Err(err)
+            }
         }
-
-        let result = self.execute_live_lookup(&req, &dedup_key).await;
-
-        if let Some(guard) = guard_opt {
-            guard.complete(&result);
-        }
-
-        result
     }
 
     async fn execute_live_lookup(
         &self,
         req: &LookupRequest,
         dedup_key: &str,
-    ) -> Result<Snapshot, AppError> {
+    ) -> Result<Arc<Snapshot>, AppError> {
         let has_api_key = self.key_store.get_key();
 
         if req.kind == LookupKind::EaName && has_api_key.is_none() {
@@ -272,11 +590,11 @@ impl ApexDeskService {
         }
 
         // Prefer official ALS API (/bridge) whenever local API Key is configured;
-        // fallback cleanly to ALS static HTML SSR for numeric UID lookups without key.
+        // fallback cleanly to ALS static HTML SSR (parsed off-thread) for numeric UID lookups without key.
         let live_res = if let Some(api_key) = has_api_key.as_deref() {
             fetch_bridge_snapshot(self.transport.as_ref(), req, api_key).await
         } else {
-            fetch_als_snapshot(self.transport.as_ref(), req).await
+            self.fetch_als_snapshot_offloaded(req).await
         };
 
         match live_res {
@@ -287,7 +605,7 @@ impl ApexDeskService {
                     let plat = snap.player.platform;
                     let (mut extra_names, lobbies_res) = tokio::join!(
                         self.enrich_als_snapshot_with_apexranked(&mut snap, &req.request_id),
-                        self.get_live_lobbies(plat, false),
+                        self.get_live_lobbies_arc(plat, false),
                     );
                     if req.kind == LookupKind::EaName {
                         extra_names.push(req.query.clone());
@@ -295,24 +613,24 @@ impl ApexDeskService {
                     self.attach_live_squad_from_lobbies(
                         &mut snap,
                         &extra_names,
-                        lobbies_res.ok().as_ref(),
+                        lobbies_res.ok().as_deref(),
                     )
                     .await;
                 } else {
                     self.attach_observed_teammates_only(&mut snap, &[]).await;
                 }
 
-                self.insert_live_cache(dedup_key.to_string(), snap.clone());
+                let snap_arc = Arc::new(snap);
+                self.insert_live_cache(dedup_key.to_string(), Arc::clone(&snap_arc));
                 let store = self.store.clone();
-                let snap_save = snap.clone();
+                let snap_save = Arc::clone(&snap_arc);
                 let q = req.query.clone();
                 let kind = req.kind;
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = store.save_snapshot(&snap_save);
-                    let _ = store.record_recent_query(&q, kind, DataMode::Live, &snap_save);
+                    let _ = store.save_snapshot_and_recent(&snap_save, Some(&q), Some(kind));
                 })
                 .await;
-                Ok(snap)
+                Ok(snap_arc)
             }
             Err(err) => {
                 let cached_fallback = self.find_live_cached_fallback(req).await;
@@ -371,13 +689,9 @@ impl ApexDeskService {
             return extra_names;
         };
 
-        if let Ok(ar_snap) = fetch_leaderboard_player_profile(
-            self.transport.as_ref(),
-            &slug,
-            als_snap.player.platform,
-            request_id,
-        )
-        .await
+        if let Ok(ar_snap) = self
+            .fetch_leaderboard_player_profile_offloaded(&slug, als_snap.player.platform, request_id)
+            .await
         {
             extra_names.push(ar_snap.player.display_name.clone());
             merge_apexranked_into_als(als_snap, ar_snap, slug);
@@ -470,8 +784,11 @@ impl ApexDeskService {
         candidates
     }
 
-    async fn attach_observed_teammates_only(&self, snap: &mut Snapshot, extra_names: &[String]) {
-        let candidates = Self::build_candidate_names(&snap.player.display_name, extra_names);
+    async fn attach_observed_teammates_for_candidates(
+        &self,
+        snap: &mut Snapshot,
+        candidates: Vec<String>,
+    ) {
         if candidates.is_empty() {
             return;
         }
@@ -487,6 +804,12 @@ impl ApexDeskService {
             }
             snap.observed_teammates = observed;
         }
+    }
+
+    async fn attach_observed_teammates_only(&self, snap: &mut Snapshot, extra_names: &[String]) {
+        let candidates = Self::build_candidate_names(&snap.player.display_name, extra_names);
+        self.attach_observed_teammates_for_candidates(snap, candidates)
+            .await;
     }
 
     async fn attach_live_squad_from_lobbies(
@@ -505,7 +828,8 @@ impl ApexDeskService {
                 snap.live_squad = Some(live_match);
             }
         }
-        self.attach_observed_teammates_only(snap, extra_names).await;
+        self.attach_observed_teammates_for_candidates(snap, candidates)
+            .await;
     }
 
     pub async fn lookup_leaderboard_player(
@@ -515,75 +839,90 @@ impl ApexDeskService {
         request_id: String,
         refresh: bool,
     ) -> Result<Snapshot, AppError> {
-        let normalized_slug = profile_slug
-            .trim()
-            .trim_start_matches('/')
-            .to_ascii_lowercase();
+        let valid_req_id = validate_request_id(&request_id)?;
+        let cleaned_slug = validate_apexranked_slug(&profile_slug)?.to_string();
+        apexranked_platform_param(platform)?;
+
+        let normalized_slug = cleaned_slug.to_ascii_lowercase();
         let key = format!("lb:{}:{normalized_slug}", platform.as_str());
         if !refresh {
             let hit_opt = {
                 let guard = lock_unpoisoned(&self.live_cache);
                 guard.get(&key).and_then(|(stored_at, cached)| {
                     if stored_at.elapsed() < Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS) {
-                        let mut hit = cached.clone();
-                        hit.request_id = request_id.clone();
-                        Some(hit)
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
                 })
             };
-            if let Some(hit) = hit_opt {
+            if let Some(cached_arc) = hit_opt {
+                let mut hit = (*cached_arc).clone();
+                hit.request_id = valid_req_id;
                 return Ok(hit);
             }
         }
 
-        let mut snap = fetch_leaderboard_player_profile(
-            self.transport.as_ref(),
-            &profile_slug,
-            platform,
-            &request_id,
-        )
-        .await?;
+        let slug_ref = cleaned_slug.as_str();
+        let req_id_ref = valid_req_id.as_str();
+        let key_ref = key.as_str();
+        let snap_arc = self
+            .in_flight
+            .run(key.clone(), move || async move {
+                // Fetch profile HTML and live lobbies concurrently!
+                let (profile_res, lobbies_res) = tokio::join!(
+                    self.fetch_leaderboard_player_profile_offloaded(slug_ref, platform, req_id_ref),
+                    self.get_live_lobbies_arc(platform, false),
+                );
+                let mut snap = profile_res?;
 
-        let (extra_names, lobbies_res) = tokio::join!(
-            self.enrich_apexranked_snapshot_with_als(
-                &mut snap,
-                &profile_slug,
-                platform,
-                &request_id,
-                refresh,
-            ),
-            self.get_live_lobbies(platform, false),
-        );
-        self.attach_live_squad_from_lobbies(&mut snap, &extra_names, lobbies_res.ok().as_ref())
-            .await;
+                let extra_names = self
+                    .enrich_apexranked_snapshot_with_als(
+                        &mut snap, slug_ref, platform, req_id_ref, refresh,
+                    )
+                    .await;
+                self.attach_live_squad_from_lobbies(
+                    &mut snap,
+                    &extra_names,
+                    lobbies_res.ok().as_deref(),
+                )
+                .await;
 
-        self.insert_live_cache(key, snap.clone());
-        let store = self.store.clone();
-        let snap_save = snap.clone();
-        let slug_q = snap.player.profile_key.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = store.save_snapshot(&snap_save);
-            let _ =
-                store.record_recent_query(&slug_q, LookupKind::EaName, DataMode::Live, &snap_save);
-        })
-        .await;
+                let snap_arc = Arc::new(snap);
+                self.insert_live_cache(key_ref.to_string(), Arc::clone(&snap_arc));
+                let store = self.store.clone();
+                let snap_save = Arc::clone(&snap_arc);
+                let slug_q = snap_arc.player.profile_key.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.save_snapshot_and_recent(
+                        &snap_save,
+                        Some(&slug_q),
+                        Some(LookupKind::EaName),
+                    );
+                })
+                .await;
 
-        Ok(snap)
+                Ok(snap_arc)
+            })
+            .await?;
+
+        let mut out = (*snap_arc).clone();
+        out.request_id = valid_req_id;
+        Ok(out)
     }
 
-    pub async fn get_live_lobbies(
+    async fn get_live_lobbies_arc(
         &self,
         platform: Platform,
         refresh: bool,
-    ) -> Result<LiveLobbiesSnapshot, AppError> {
+    ) -> Result<Arc<LiveLobbiesSnapshot>, AppError> {
+        apexranked_platform_param(platform)?;
         if !refresh {
             let cached_opt = {
                 let guard = lock_unpoisoned(&self.lobbies_cache);
                 guard.get(&platform).and_then(|(ts, cached)| {
                     if ts.elapsed() < Duration::from_secs(LOBBIES_CACHE_TTL_SECS) {
-                        Some(cached.clone())
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
@@ -594,18 +933,33 @@ impl ApexDeskService {
             }
         }
 
-        let snap = fetch_live_lobbies(self.transport.as_ref(), platform).await?;
-        {
-            let mut guard = lock_unpoisoned(&self.lobbies_cache);
-            guard.insert(platform, (Instant::now(), snap.clone()));
-        }
-        let store = self.store.clone();
-        let snap_to_record = snap.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            let _ = store.record_observed_lobbies(&snap_to_record);
-        })
-        .await;
-        Ok(snap)
+        self.lobbies_flight
+            .run(platform, move || async move {
+                let snap = fetch_live_lobbies(self.transport.as_ref(), platform).await?;
+                let arc = Arc::new(snap);
+                {
+                    let mut guard = lock_unpoisoned(&self.lobbies_cache);
+                    guard.insert(platform, (Instant::now(), Arc::clone(&arc)));
+                }
+                let store = self.store.clone();
+                let snap_to_record = Arc::clone(&arc);
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = store.record_observed_lobbies(&snap_to_record);
+                })
+                .await;
+                Ok(arc)
+            })
+            .await
+    }
+
+    pub async fn get_live_lobbies(
+        &self,
+        platform: Platform,
+        refresh: bool,
+    ) -> Result<LiveLobbiesSnapshot, AppError> {
+        self.get_live_lobbies_arc(platform, refresh)
+            .await
+            .map(|arc| (*arc).clone())
     }
 
     pub async fn search_players(
@@ -625,13 +979,16 @@ impl ApexDeskService {
         search_apexranked_players(self.transport.as_ref(), trimmed, platform).await
     }
 
-    pub async fn get_server_status(&self, refresh: bool) -> Result<ServerStatusSnapshot, AppError> {
+    async fn get_server_status_arc(
+        &self,
+        refresh: bool,
+    ) -> Result<Arc<ServerStatusSnapshot>, AppError> {
         if !refresh {
             let cached_opt = {
                 let guard = lock_unpoisoned(&self.servers_cache);
                 guard.as_ref().and_then(|(ts, cached)| {
                     if ts.elapsed() < Duration::from_secs(SERVERS_CACHE_TTL_SECS) {
-                        Some(cached.clone())
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
@@ -649,27 +1006,39 @@ impl ApexDeskService {
             ));
         };
 
-        let status = fetch_server_status(self.transport.as_ref(), &api_key).await?;
-        {
-            let mut guard = lock_unpoisoned(&self.servers_cache);
-            *guard = Some((Instant::now(), status.clone()));
-        }
-        Ok(status)
+        self.servers_flight
+            .run((), move || async move {
+                let status = fetch_server_status(self.transport.as_ref(), &api_key).await?;
+                let arc = Arc::new(status);
+                {
+                    let mut guard = lock_unpoisoned(&self.servers_cache);
+                    *guard = Some((Instant::now(), Arc::clone(&arc)));
+                }
+                Ok(arc)
+            })
+            .await
     }
 
-    pub async fn get_leaderboard(
+    pub async fn get_server_status(&self, refresh: bool) -> Result<ServerStatusSnapshot, AppError> {
+        self.get_server_status_arc(refresh)
+            .await
+            .map(|arc| (*arc).clone())
+    }
+
+    async fn get_leaderboard_arc(
         &self,
         platform: Platform,
         page: u32,
         refresh: bool,
-    ) -> Result<LeaderboardPage, AppError> {
+    ) -> Result<Arc<LeaderboardPage>, AppError> {
+        apexranked_platform_param(platform)?;
         let clamped = page.clamp(1, 15);
         if !refresh {
             let cached_opt = {
                 let guard = lock_unpoisoned(&self.leaderboard_cache);
                 guard.get(&(platform, clamped)).and_then(|(ts, cached)| {
                     if ts.elapsed() < Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS) {
-                        Some(cached.clone())
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
@@ -680,90 +1049,114 @@ impl ApexDeskService {
             }
         }
 
-        let (lb_res, cap_res, lobbies_res) = tokio::join!(
-            fetch_leaderboard_page(self.transport.as_ref(), platform, clamped),
-            self.get_predator_cap(false),
-            self.get_live_lobbies(platform, false),
-        );
+        self.leaderboard_flight
+            .run((platform, clamped), move || async move {
+                let (lb_res, cap_res, lobbies_res) = tokio::join!(
+                    self.fetch_leaderboard_page_offloaded(platform, clamped),
+                    self.get_predator_cap_arc(false),
+                    self.get_live_lobbies_arc(platform, false),
+                );
 
-        let mut lb = lb_res?;
-        if let Ok(cap) = cap_res {
-            let cutoff = match platform {
-                Platform::Pc => cap.pc.cutoff_rp,
-                Platform::Ps4 => cap.ps4.cutoff_rp,
-                Platform::X1 => cap.x1.cutoff_rp,
-                Platform::Switch => cap.switch.cutoff_rp,
-            };
-            if cutoff > 0 {
-                lb.pred_cap_rp = Some(cutoff);
-            }
-        }
-
-        if let Ok(lobbies) = lobbies_res {
-            let mut squad_size_by_name: HashMap<String, u32> = HashMap::new();
-            let mut squad_size_by_slug: HashMap<String, u32> = HashMap::new();
-            for lobby in &lobbies.lobbies {
-                let mut group_counts: HashMap<u32, usize> = HashMap::new();
-                for member in &lobby.members {
-                    if let Some(group_id) = member.squad_group {
-                        *group_counts.entry(group_id).or_insert(0) += 1;
+                let mut lb = lb_res?;
+                if let Ok(cap) = cap_res {
+                    let cutoff = match platform {
+                        Platform::Pc => cap.pc.cutoff_rp,
+                        Platform::Ps4 => cap.ps4.cutoff_rp,
+                        Platform::X1 => cap.x1.cutoff_rp,
+                        Platform::Switch => cap.switch.cutoff_rp,
+                    };
+                    if cutoff > 0 {
+                        lb.pred_cap_rp = Some(cutoff);
                     }
                 }
-                for member in &lobby.members {
-                    if let Some(group_id) = member.squad_group {
-                        let count = group_counts.get(&group_id).copied().unwrap_or(0);
-                        if count >= 2 {
-                            let size = count as u32;
-                            let name_key = member.name.trim().to_lowercase();
-                            if !name_key.is_empty() {
-                                squad_size_by_name
-                                    .entry(name_key)
-                                    .and_modify(|v| *v = (*v).max(size))
-                                    .or_insert(size);
+
+                if let Ok(lobbies) = lobbies_res {
+                    let mut squad_size_by_name: HashMap<String, u32> = HashMap::new();
+                    let mut squad_size_by_slug: HashMap<String, u32> = HashMap::new();
+                    for lobby in &lobbies.lobbies {
+                        let mut group_counts: HashMap<u32, usize> = HashMap::new();
+                        for member in &lobby.members {
+                            if let Some(group_id) = member.squad_group {
+                                if group_id != 0 {
+                                    *group_counts.entry(group_id).or_insert(0) += 1;
+                                }
                             }
-                            if let Some(slug) = member
-                                .profile_slug
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                            {
-                                squad_size_by_slug
-                                    .entry(slug.to_lowercase())
-                                    .and_modify(|v| *v = (*v).max(size))
-                                    .or_insert(size);
+                        }
+                        for member in &lobby.members {
+                            if let Some(group_id) = member.squad_group {
+                                if group_id == 0 {
+                                    continue;
+                                }
+                                let count = group_counts.get(&group_id).copied().unwrap_or(0);
+                                if (2..=4).contains(&count) {
+                                    let size = count as u32;
+                                    let name_key = member.name.trim().to_lowercase();
+                                    if !name_key.is_empty() {
+                                        squad_size_by_name
+                                            .entry(name_key)
+                                            .and_modify(|v| *v = (*v).max(size))
+                                            .or_insert(size);
+                                    }
+                                    if let Some(slug) = member
+                                        .profile_slug
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        squad_size_by_slug
+                                            .entry(slug.to_lowercase())
+                                            .and_modify(|v| *v = (*v).max(size))
+                                            .or_insert(size);
+                                    }
+                                }
                             }
                         }
                     }
+                    for entry in &mut lb.entries {
+                        let name_key = entry.display_name.trim().to_lowercase();
+                        let slug_key = entry.profile_slug.trim().to_lowercase();
+                        if let Some(&size) = squad_size_by_name
+                            .get(&name_key)
+                            .or_else(|| squad_size_by_slug.get(&slug_key))
+                        {
+                            entry.live_squad_size = Some(size);
+                        }
+                    }
                 }
-            }
-            for entry in &mut lb.entries {
-                let name_key = entry.display_name.trim().to_lowercase();
-                let slug_key = entry.profile_slug.trim().to_lowercase();
-                if let Some(&size) = squad_size_by_name
-                    .get(&name_key)
-                    .or_else(|| squad_size_by_slug.get(&slug_key))
-                {
-                    entry.live_squad_size = Some(size);
-                }
-            }
-        }
 
-        {
-            let mut guard = lock_unpoisoned(&self.leaderboard_cache);
-            let ttl = Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS);
-            guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
-            guard.insert((platform, clamped), (Instant::now(), lb.clone()));
-        }
-        Ok(lb)
+                let arc = Arc::new(lb);
+                {
+                    let mut guard = lock_unpoisoned(&self.leaderboard_cache);
+                    let ttl = Duration::from_secs(LEADERBOARD_CACHE_TTL_SECS);
+                    guard.retain(|_, (ts, _)| ts.elapsed() < ttl);
+                    guard.insert((platform, clamped), (Instant::now(), Arc::clone(&arc)));
+                }
+                Ok(arc)
+            })
+            .await
     }
 
-    pub async fn get_predator_cap(&self, refresh: bool) -> Result<PredatorCapSnapshot, AppError> {
+    pub async fn get_leaderboard(
+        &self,
+        platform: Platform,
+        page: u32,
+        refresh: bool,
+    ) -> Result<LeaderboardPage, AppError> {
+        self.get_leaderboard_arc(platform, page, refresh)
+            .await
+            .map(|arc| (*arc).clone())
+    }
+
+    async fn get_predator_cap_arc(
+        &self,
+        refresh: bool,
+    ) -> Result<Arc<PredatorCapSnapshot>, AppError> {
         if !refresh {
             let cached_opt = {
                 let guard = lock_unpoisoned(&self.predator_cache);
                 guard.as_ref().and_then(|(ts, cached)| {
                     if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        Some(cached.clone())
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
@@ -780,24 +1173,36 @@ impl ApexDeskService {
                 "未配置本机 ALS API Key，请在“设置”中填写后获取实时猎杀门槛。",
             ));
         };
-        let cap = fetch_predator_cap(self.transport.as_ref(), &api_key).await?;
-        {
-            let mut guard = lock_unpoisoned(&self.predator_cache);
-            *guard = Some((Instant::now(), cap.clone()));
-        }
-        Ok(cap)
+
+        self.predator_flight
+            .run((), move || async move {
+                let cap = fetch_predator_cap(self.transport.as_ref(), &api_key).await?;
+                let arc = Arc::new(cap);
+                {
+                    let mut guard = lock_unpoisoned(&self.predator_cache);
+                    *guard = Some((Instant::now(), Arc::clone(&arc)));
+                }
+                Ok(arc)
+            })
+            .await
     }
 
-    pub async fn get_all_rotations(
+    pub async fn get_predator_cap(&self, refresh: bool) -> Result<PredatorCapSnapshot, AppError> {
+        self.get_predator_cap_arc(refresh)
+            .await
+            .map(|arc| (*arc).clone())
+    }
+
+    async fn get_all_rotations_arc(
         &self,
         refresh: bool,
-    ) -> Result<Vec<MapRotationSnapshot>, AppError> {
+    ) -> Result<Arc<Vec<MapRotationSnapshot>>, AppError> {
         if !refresh {
             let cached_opt = {
                 let guard = lock_unpoisoned(&self.all_rotations_cache);
                 guard.as_ref().and_then(|(ts, cached)| {
                     if ts.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        Some(cached.clone())
+                        Some(Arc::clone(cached))
                     } else {
                         None
                     }
@@ -808,22 +1213,31 @@ impl ApexDeskService {
             }
         }
 
-        if let Some(api_key) = self.key_store.get_key() {
-            let list = fetch_all_rotations_api(self.transport.as_ref(), &api_key).await?;
-            {
-                let mut guard = lock_unpoisoned(&self.all_rotations_cache);
-                *guard = Some((Instant::now(), list.clone()));
-            }
-            return Ok(list);
-        }
+        self.all_rotations_flight
+            .run((), move || async move {
+                let list = if let Some(api_key) = self.key_store.get_key() {
+                    fetch_all_rotations_api(self.transport.as_ref(), &api_key).await?
+                } else {
+                    // Fallback without API key: single HTTP fetch + off-thread DOM parse for BR Ranked & BR Pubs
+                    self.fetch_all_rotations_html_offloaded(Utc::now()).await?
+                };
+                let arc = Arc::new(list);
+                {
+                    let mut guard = lock_unpoisoned(&self.all_rotations_cache);
+                    *guard = Some((Instant::now(), Arc::clone(&arc)));
+                }
+                Ok(arc)
+            })
+            .await
+    }
 
-        // Fallback without API key: single HTTP fetch + single DOM parse for BR Ranked & BR Pubs
-        let list = fetch_all_rotations_html(self.transport.as_ref(), Utc::now()).await?;
-        {
-            let mut guard = lock_unpoisoned(&self.all_rotations_cache);
-            *guard = Some((Instant::now(), list.clone()));
-        }
-        Ok(list)
+    pub async fn get_all_rotations(
+        &self,
+        refresh: bool,
+    ) -> Result<Vec<MapRotationSnapshot>, AppError> {
+        self.get_all_rotations_arc(refresh)
+            .await
+            .map(|arc| (*arc).clone())
     }
 
     pub async fn get_rotation(
@@ -831,9 +1245,9 @@ impl ApexDeskService {
         mode: RotationMode,
         refresh: bool,
     ) -> Result<MapRotationSnapshot, AppError> {
-        if let Ok(all) = self.get_all_rotations(refresh).await {
-            if let Some(found) = all.into_iter().find(|m| m.mode == mode) {
-                return Ok(found);
+        if let Ok(all) = self.get_all_rotations_arc(refresh).await {
+            if let Some(found) = all.iter().find(|m| m.mode == mode) {
+                return Ok(found.clone());
             }
         }
 
@@ -842,24 +1256,25 @@ impl ApexDeskService {
                 let guard = lock_unpoisoned(&self.rotation_cache);
                 guard.get(&mode).and_then(|(stored_at, snap)| {
                     if stored_at.elapsed() < Duration::from_secs(CACHE_TTL_SECS) {
-                        Some(snap.clone())
+                        Some(Arc::clone(snap))
                     } else {
                         None
                     }
                 })
             };
             if let Some(snap) = cached_opt {
-                return Ok(snap);
+                return Ok((*snap).clone());
             }
         }
 
         let now = Utc::now();
-        let snap = fetch_map_rotation(self.transport.as_ref(), mode, now).await?;
+        let snap = self.fetch_map_rotation_offloaded(mode, now).await?;
+        let arc = Arc::new(snap);
         {
             let mut guard = lock_unpoisoned(&self.rotation_cache);
-            guard.insert(mode, (Instant::now(), snap.clone()));
+            guard.insert(mode, (Instant::now(), Arc::clone(&arc)));
         }
-        Ok(snap)
+        Ok((*arc).clone())
     }
 
     async fn find_live_cached_fallback(&self, req: &LookupRequest) -> Option<Snapshot> {
@@ -896,20 +1311,19 @@ impl ApexDeskService {
         platform: Platform,
     ) -> Vec<PlayerCandidate> {
         let store = self.store.clone();
-        let target = query.to_lowercase();
-        let summaries = tokio::task::spawn_blocking(move || store.list_cached_snapshots().ok())
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let query_owned = query.to_string();
+        let summaries = tokio::task::spawn_blocking(move || {
+            store
+                .find_cached_candidates_by_name(platform, &query_owned, 20)
+                .ok()
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
 
         summaries
             .into_iter()
-            .filter(|s| {
-                s.namespace != DataNamespace::Sample
-                    && s.platform == platform
-                    && s.display_name.to_lowercase() == target
-            })
             .map(|s| PlayerCandidate {
                 source: s.source,
                 source_label: s.source.display_label().to_string(),
@@ -929,30 +1343,28 @@ impl ApexDeskService {
             .collect()
     }
 
-    pub fn preview_import(
+    pub async fn preview_import(
         &self,
         req: ImportPreviewRequest,
     ) -> Result<ImportPreviewResult, AppError> {
-        preview_import(&req)
+        tokio::task::spawn_blocking(move || preview_import(&req))
+            .await
+            .map_err(|_| AppError::new(ErrorCode::InvalidImport, "导入预览任务异常。"))?
     }
 
     pub async fn confirm_import(&self, req: ImportConfirmRequest) -> Result<Snapshot, AppError> {
-        let snap = build_manual_snapshot(&req)?;
         let store = self.store.clone();
-        let snap_clone = snap.clone();
-        tokio::task::spawn_blocking(move || -> Result<(), AppError> {
-            store.save_snapshot(&snap_clone)?;
-            store.record_recent_query(
-                &snap_clone.player.display_name,
-                LookupKind::EaName,
-                DataMode::Live,
-                &snap_clone,
+        tokio::task::spawn_blocking(move || -> Result<Snapshot, AppError> {
+            let snap = build_manual_snapshot(&req)?;
+            store.save_snapshot_and_recent(
+                &snap,
+                Some(&snap.player.display_name),
+                Some(LookupKind::EaName),
             )?;
-            Ok(())
+            Ok(snap)
         })
         .await
-        .map_err(|_| AppError::new(ErrorCode::StorageError, "保存导入快照任务异常。"))??;
-        Ok(snap)
+        .map_err(|_| AppError::new(ErrorCode::StorageError, "保存导入快照任务异常。"))?
     }
 
     pub async fn list_recent(&self) -> Result<Vec<RecentQueryEntry>, AppError> {
@@ -1402,6 +1814,7 @@ mod tests {
                 rank: Some("钻石 IV".into()),
                 current_rp: Some(12264),
             })
+            .await
             .unwrap();
         assert_eq!(preview.cards.len(), 1);
         assert!(svc.list_cached_snapshots().await.unwrap().is_empty());
@@ -2114,7 +2527,7 @@ mod tests {
             .expect("waiter must not deadlock")
             .unwrap();
         assert!(waiter_res.is_err());
-        assert!(lock_unpoisoned(&svc.in_flight).is_empty());
+        assert!(svc.in_flight.is_empty());
 
         // Subsequent lookup for the exact same key succeeds cleanly
         let ok = svc.lookup_player(req).await.unwrap();
@@ -2181,8 +2594,118 @@ mod tests {
 
         // Verify live_cache is bounded at MAX_LIVE_CACHE_ENTRIES (64)
         for i in 0..80 {
-            svc.insert_live_cache(format!("key-{i}"), base.clone());
+            svc.insert_live_cache(format!("key-{i}"), Arc::new(base.clone()));
         }
         assert!(lock_unpoisoned(&svc.live_cache).len() <= MAX_LIVE_CACHE_ENTRIES);
+    }
+
+    #[tokio::test]
+    async fn single_flight_coalesces_concurrent_requests() {
+        use tokio::sync::Notify;
+
+        struct DelayedLobbiesTransport {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            calls: AtomicUsize,
+        }
+
+        impl HttpTransport for DelayedLobbiesTransport {
+            fn get_with_auth<'a>(
+                &'a self,
+                url: &'a str,
+                _auth_header: Option<&'a str>,
+            ) -> BoxFuture<'a, Result<HttpResponse, AppError>> {
+                let url_owned = url.to_string();
+                Box::pin(async move {
+                    self.calls.fetch_add(1, Ordering::SeqCst);
+                    self.started.notify_one();
+                    self.release.notified().await;
+                    Ok(HttpResponse {
+                        status: 200,
+                        final_url: url_owned,
+                        body: r#"{
+                            "generated_at": "2026-12-31T10:00:00Z",
+                            "active_lobbies": 1,
+                            "preds_in_match": 2,
+                            "lobbies": []
+                        }"#
+                        .into(),
+                        retry_after_s: None,
+                    })
+                })
+            }
+        }
+
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let transport = Arc::new(DelayedLobbiesTransport {
+            started: started.clone(),
+            release: release.clone(),
+            calls: AtomicUsize::new(0),
+        });
+        let store = Store::open_in_memory().unwrap();
+        let svc =
+            Arc::new(ApexDeskService::with_custom_transport(store, transport.clone()).unwrap());
+
+        let s1 = svc.clone();
+        let h1 = tokio::spawn(async move { s1.get_live_lobbies(Platform::Pc, false).await });
+        started.notified().await;
+
+        let s2 = svc.clone();
+        let h2 = tokio::spawn(async move { s2.get_live_lobbies(Platform::Pc, false).await });
+        let s3 = svc.clone();
+        let h3 = tokio::spawn(async move { s3.get_live_lobbies(Platform::Pc, false).await });
+        for _ in 0..100 {
+            if svc.lobbies_flight.receiver_count(&Platform::Pc) == 2 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(svc.lobbies_flight.receiver_count(&Platform::Pc), 2);
+
+        release.notify_one();
+
+        let (r1, r2, r3) = tokio::join!(h1, h2, h3);
+        assert_eq!(r1.unwrap().unwrap().active_lobbies, 1);
+        assert_eq!(r2.unwrap().unwrap().active_lobbies, 1);
+        assert_eq!(r3.unwrap().unwrap().active_lobbies, 1);
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
+        assert!(svc.lobbies_flight.is_empty());
+    }
+
+    #[tokio::test]
+    async fn lookup_leaderboard_player_rejects_invalid_request_id_and_slug_before_network() {
+        let store = Store::open_in_memory().unwrap();
+        let transport = Arc::new(MockTransport::new(vec![]));
+        let svc = ApexDeskService::with_custom_transport(store, transport.clone()).unwrap();
+
+        let long_id = "r".repeat(65);
+        for bad_req_id in ["", "   ", "bad\nid", "bad\x07id", long_id.as_str()] {
+            let err = svc
+                .lookup_leaderboard_player(
+                    "ValidSlug~pc-1234".into(),
+                    Platform::Pc,
+                    bad_req_id.into(),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+
+        for bad_slug in ["", "   ", "bad/slug", "../escape", "bad slug"] {
+            let err = svc
+                .lookup_leaderboard_player(
+                    bad_slug.into(),
+                    Platform::Pc,
+                    "req-valid-1".into(),
+                    false,
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+        }
+
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 0);
     }
 }

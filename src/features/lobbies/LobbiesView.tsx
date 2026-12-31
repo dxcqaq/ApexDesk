@@ -1,22 +1,25 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 
 import type { ApexDeskApi } from '../../api/client';
 import {
   formatDurationMmSs,
-  formatLegendName,
   formatLocalTimeShort,
   formatMapName,
   formatThousands,
   translateGameMode,
 } from '../../api/legends';
-import type {
-  AppError,
-  LiveLobbiesSnapshot,
-  LiveLobby,
-  LobbyMember,
-  Platform,
-} from '../../api/types';
-import { LegendAvatar } from '../../components/LegendAvatar';
+import type { AppError, LiveLobbiesSnapshot, Platform } from '../../api/types';
+import { LobbyMemberRow } from './LobbyMemberRow';
+import {
+  compareLobbiesByIntensity,
+  groupLobbyMembers,
+  memberMatchesQuery,
+  resolveHeatColor,
+  resolveLobbyHeat,
+  type GroupedLiveLobby,
+} from './lobbyUtils';
+
+export { groupLobbyMembers, resolveLobbyHeat, type GroupedLobbyMembers } from './lobbyUtils';
 
 export interface LobbiesViewProps {
   api: ApexDeskApi;
@@ -24,80 +27,11 @@ export interface LobbiesViewProps {
   onOpenExternal: () => void;
 }
 
-export interface GroupedLobbyMembers {
-  squads: Array<{ group: number; members: LobbyMember[] }>;
-  solos: LobbyMember[];
-}
-
-export function groupLobbyMembers(members: LobbyMember[]): GroupedLobbyMembers {
-  const byGroup = new Map<number, LobbyMember[]>();
-  const solos: LobbyMember[] = [];
-
-  for (const m of members) {
-    if (m.squad_group !== null && m.squad_group !== undefined) {
-      const bucket = byGroup.get(m.squad_group);
-      if (bucket) {
-        bucket.push(m);
-      } else {
-        byGroup.set(m.squad_group, [m]);
-      }
-    } else {
-      solos.push(m);
-    }
-  }
-
-  const sortMembers = (list: LobbyMember[]) =>
-    list.sort((a, b) => {
-      const posA = a.ladder_pos ?? Number.MAX_SAFE_INTEGER;
-      const posB = b.ladder_pos ?? Number.MAX_SAFE_INTEGER;
-      if (posA !== posB) return posA - posB;
-      return b.rp - a.rp;
-    });
-
-  const squads = [...byGroup.entries()]
-    .sort(([gA], [gB]) => gA - gB)
-    .map(([group, list]) => ({
-      group,
-      members: sortMembers(list),
-    }));
-
-  return {
-    squads,
-    solos: sortMembers(solos),
-  };
-}
-
-export function resolveLobbyHeat(heat: number): { label: string } {
-  if (heat >= 4) {
-    return { label: '极高强度' };
-  }
-  if (heat === 3) {
-    return { label: '高强度' };
-  }
-  if (heat === 2) {
-    return { label: '中强度' };
-  }
-  return { label: '常规对局' };
-}
-
-function resolveHeatColor(heat: number): string {
-  if (heat >= 4) return '#fca5a5';
-  if (heat === 3) return 'var(--warn-amber)';
-  if (heat === 2) return 'var(--info-blue)';
-  return 'var(--text-muted)';
-}
-
-function memberMatchesQuery(member: LobbyMember, q: string): boolean {
-  if (!q) return false;
-  return (
-    member.name.toLowerCase().includes(q) ||
-    (member.legend ?? '').toLowerCase().includes(q) ||
-    formatLegendName(member.legend).toLowerCase().includes(q) ||
-    (member.ladder_pos !== null && `#${member.ladder_pos}` === q)
-  );
-}
-
-export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: LobbiesViewProps) {
+export const LobbiesView = memo(function LobbiesView({
+  api,
+  onSelectPlayerName,
+  onOpenExternal,
+}: LobbiesViewProps) {
   const [platform, setPlatform] = useState<Platform>('PC');
   const [filterText, setFilterText] = useState('');
   const [onlyStacks, setOnlyStacks] = useState(false);
@@ -105,6 +39,7 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const deferredFilterText = useDeferredValue(filterText);
   const loadSeqRef = useRef(0);
 
   useEffect(() => {
@@ -142,13 +77,18 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
   const activePlatform = data?.platform ?? platform;
   const lobbies = useMemo(() => data?.lobbies ?? [], [data]);
 
-  const groupedLobbies = useMemo(
+  const groupedLobbies = useMemo<GroupedLiveLobby[]>(
     () =>
       lobbies.map((lobby) => ({
         lobby,
         grouped: groupLobbyMembers(lobby.members),
       })),
     [lobbies],
+  );
+
+  const sortedGroupedLobbies = useMemo(
+    () => [...groupedLobbies].sort((a, b) => compareLobbiesByIntensity(a.lobby, b.lobby)),
+    [groupedLobbies],
   );
 
   const totalConfirmedStacks = useMemo(
@@ -160,122 +100,23 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
     [groupedLobbies],
   );
 
-  const normalizedQuery = filterText.trim().toLowerCase();
+  const deferredQuery = deferredFilterText.trim().toLowerCase();
 
   const visibleLobbies = useMemo(() => {
-    const sorted = [...groupedLobbies].sort((a, b) => {
-      if (b.lobby.difficulty_heat !== a.lobby.difficulty_heat) {
-        return b.lobby.difficulty_heat - a.lobby.difficulty_heat;
-      }
-      if (b.lobby.confirmed_stacks !== a.lobby.confirmed_stacks) {
-        return b.lobby.confirmed_stacks - a.lobby.confirmed_stacks;
-      }
-      return b.lobby.pred_density - a.lobby.pred_density;
-    });
-
-    return sorted.filter(({ lobby, grouped }) => {
+    return sortedGroupedLobbies.filter(({ lobby, grouped }) => {
       if (onlyStacks && grouped.squads.length === 0 && lobby.confirmed_stacks === 0) {
         return false;
       }
-      if (!normalizedQuery) return true;
+      if (!deferredQuery) return true;
       const mapMatch =
-        lobby.map_name.toLowerCase().includes(normalizedQuery) ||
-        formatMapName(lobby.map_name).toLowerCase().includes(normalizedQuery);
+        lobby.map_name.toLowerCase().includes(deferredQuery) ||
+        formatMapName(lobby.map_name).toLowerCase().includes(deferredQuery);
       if (mapMatch) return true;
-      return lobby.members.some((m) => memberMatchesQuery(m, normalizedQuery));
+      return lobby.members.some((m) => memberMatchesQuery(m, deferredQuery));
     });
-  }, [groupedLobbies, onlyStacks, normalizedQuery]);
+  }, [sortedGroupedLobbies, onlyStacks, deferredQuery]);
 
-  function renderTeammateRow(member: LobbyMember, targetPlatform: Platform) {
-    const isMatched = Boolean(normalizedQuery && memberMatchesQuery(member, normalizedQuery));
-    return (
-      <button
-        key={`${member.name}-${member.profile_slug ?? member.rp}`}
-        type="button"
-        className={`teammate-row ${isMatched ? 'matched' : ''}`}
-        style={isMatched ? { background: 'rgba(56, 189, 248, 0.09)' } : undefined}
-        onClick={() => onSelectPlayerName(member.name, targetPlatform, member.profile_slug)}
-      >
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            gap: 10,
-            minWidth: 0,
-            flex: '1 1 auto',
-          }}
-        >
-          <LegendAvatar legend={member.legend} size={28} />
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'baseline',
-              gap: 7,
-              minWidth: 0,
-              flex: '1 1 auto',
-            }}
-          >
-            {member.ladder_pos !== null && (
-              <span
-                className="num-display"
-                style={{
-                  fontSize: 12,
-                  color: 'var(--pred-gold)',
-                  flexShrink: 0,
-                }}
-              >
-                #{member.ladder_pos}
-              </span>
-            )}
-            <span
-              style={{
-                fontWeight: 500,
-                fontSize: 13.5,
-                color: 'var(--text-primary)',
-                overflow: 'hidden',
-                textOverflow: 'ellipsis',
-                whiteSpace: 'nowrap',
-              }}
-              title={member.name}
-            >
-              {member.name}
-            </span>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 14, flexShrink: 0 }}>
-          <span
-            style={{
-              fontSize: 12,
-              color: 'var(--text-muted)',
-              whiteSpace: 'nowrap',
-            }}
-          >
-            {formatLegendName(member.legend)}
-          </span>
-          <span
-            className="num-display"
-            style={{
-              fontSize: 13.5,
-              color: 'var(--text-secondary)',
-              minWidth: 74,
-              textAlign: 'right',
-            }}
-          >
-            {formatThousands(member.rp)} RP
-          </span>
-        </div>
-      </button>
-    );
-  }
-
-  function renderLobbyCard({
-    lobby,
-    grouped,
-  }: {
-    lobby: LiveLobby;
-    grouped: GroupedLobbyMembers;
-  }) {
+  function renderLobbyCard({ lobby, grouped }: GroupedLiveLobby) {
     const heat = resolveLobbyHeat(lobby.difficulty_heat);
     const heatColor = resolveHeatColor(lobby.difficulty_heat);
     const { squads, solos } = grouped;
@@ -377,7 +218,15 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
                 )}
               </div>
               <div className="teammate-list">
-                {sq.members.map((m) => renderTeammateRow(m, activePlatform))}
+                {sq.members.map((m) => (
+                  <LobbyMemberRow
+                    key={`${m.name}-${m.profile_slug ?? m.rp}`}
+                    member={m}
+                    platform={activePlatform}
+                    isMatched={Boolean(deferredQuery && memberMatchesQuery(m, deferredQuery))}
+                    onSelect={onSelectPlayerName}
+                  />
+                ))}
               </div>
             </div>
           ))}
@@ -400,7 +249,15 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
                 同局单排 / 未识别组队（{solos.length} 人）
               </div>
               <div className="teammate-list">
-                {solos.map((m) => renderTeammateRow(m, activePlatform))}
+                {solos.map((m) => (
+                  <LobbyMemberRow
+                    key={`${m.name}-${m.profile_slug ?? m.rp}`}
+                    member={m}
+                    platform={activePlatform}
+                    isMatched={Boolean(deferredQuery && memberMatchesQuery(m, deferredQuery))}
+                    onSelect={onSelectPlayerName}
+                  />
+                ))}
               </div>
             </div>
           )}
@@ -471,10 +328,7 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
           </div>
           <div className="kpi-cell">
             <div className="kpi-label">对局中猎杀玩家</div>
-            <div
-              className="kpi-value num-display"
-              style={{ color: 'var(--accent-primary)' }}
-            >
+            <div className="kpi-value num-display" style={{ color: 'var(--accent-primary)' }}>
               {data ? formatThousands(data.preds_in_match) : loading ? '…' : '0'}
             </div>
           </div>
@@ -535,7 +389,7 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
       ) : visibleLobbies.length === 0 ? (
         <div className="card">
           <p className="hint-text">
-            {normalizedQuery || onlyStacks
+            {deferredQuery || onlyStacks
               ? '当前筛选条件下没有匹配的进行中对局，可清空关键词或取消筛选查看全部。'
               : '当前暂未检测到进行中的猎杀对局，可稍后点击“刷新对局”重新同步。'}
           </p>
@@ -547,4 +401,4 @@ export function LobbiesView({ api, onSelectPlayerName, onOpenExternal }: Lobbies
       )}
     </div>
   );
-}
+});

@@ -1,6 +1,8 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 
-interface ConfirmDialogProps {
+import { useModalDialog } from '../hooks/useModalDialog';
+
+export interface ConfirmDialogProps {
   open: boolean;
   title: string;
   description: string;
@@ -19,20 +21,21 @@ export function ConfirmDialog({
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onCancel]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalDialog(open, onCancel, dialogRef);
 
   if (!open) return null;
 
   return (
-    <div className="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
-      <div className="modal modal-sm">
+    <div className="modal-backdrop">
+      <div
+        className="modal modal-sm"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="confirm-title"
+      >
         <div className="card-header" style={{ marginBottom: 0 }}>
           <h3 id="confirm-title" style={{ margin: 0, fontSize: 16 }}>
             {title}

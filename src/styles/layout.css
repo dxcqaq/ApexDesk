@@ -139,8 +139,7 @@
 }
 
 .topbar {
-  background: rgba(9, 10, 14, 0.88);
-  backdrop-filter: blur(16px);
+  background: var(--bg-base);
   border-bottom: 1px solid rgba(255, 255, 255, 0.05);
   padding: 11px 28px;
   display: flex;
@@ -737,7 +736,6 @@ mark.search-hl {
   object-position: center;
   display: block;
   filter: contrast(1.04) saturate(1.06);
-  will-change: transform;
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -1065,11 +1063,6 @@ mark.search-hl {
   flex-wrap: wrap;
 }
 
-.card-header > .profile-subtabs {
-  width: auto;
-  flex: 1 1 320px;
-}
-
 .profile-subtab {
   position: relative;
   border: none;
@@ -1348,6 +1341,8 @@ button.teammate-row:active {
   border-top: 1px solid rgba(255, 255, 255, 0.05);
   border-radius: 0;
   box-shadow: none;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 84px;
   transition: background 140ms ease, border-color 140ms ease, border-radius 140ms ease;
 }
 
@@ -1425,6 +1420,8 @@ button.teammate-row:active {
   padding: 10px 0;
   border-top: 1px solid var(--border-hairline);
   font-size: 13px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 56px;
 }
 
 .legend-bar-row:first-child {
@@ -1538,17 +1535,6 @@ button.teammate-row:active {
   background: var(--text-muted);
 }
 
-.api-scope-list li:has(> .dot) {
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  padding-left: 0;
-}
-
-.api-scope-list li:has(> .dot)::before {
-  display: none;
-}
-
 /* ====== Full-Body Legend Portrait Cards ====== */
 .legend-portrait-grid {
   display: grid;
@@ -1563,6 +1549,8 @@ button.teammate-row:active {
   background: rgba(255, 255, 255, 0.02);
   display: flex;
   flex-direction: column;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 260px;
   transition: border-color 160ms ease, background 160ms ease, box-shadow 180ms ease;
 }
 
@@ -1644,6 +1632,8 @@ button.teammate-row:active {
   gap: 12px;
   box-shadow: var(--shadow-card);
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
 }
 
 .lobby-card-header {
@@ -1672,6 +1662,8 @@ button.teammate-row:active {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 180px;
 }
 
 /* ====== Predator Leaderboard ====== */
@@ -1790,18 +1782,6 @@ button.teammate-row:active {
   border: none;
 }
 
-.badge-info {
-  background: rgba(56, 189, 248, 0.11);
-  color: #38bdf8;
-  border: none;
-}
-
-.badge-pred {
-  background: rgba(230, 57, 70, 0.14);
-  color: #fda4af;
-  border: none;
-}
-
 .coverage-bar-track {
   margin-top: 8px;
   height: 4px;
@@ -1855,6 +1835,7 @@ button.teammate-row:active {
 .table-wrap {
   width: 100%;
   overflow-x: auto;
+  contain: style;
 }
 
 /* ====== Frameless Editorial Desktop Table ====== */
@@ -2079,6 +2060,41 @@ button.teammate-row:active {
 
 .toggle-row:last-child {
   border-bottom: none;
+}
+
+/* ====== Error Boundary Fallback ====== */
+.error-boundary-card {
+  width: calc(100% - 32px);
+  max-width: 520px;
+  margin: 48px auto;
+  padding: 24px 26px;
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-top: 2px solid var(--accent-primary);
+  box-shadow: var(--shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.error-boundary-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.error-boundary-detail {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-inset);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  color: var(--text-secondary);
+  word-break: break-word;
 }
 
 /* ====== Responsive Breakpoints (1100px / 1060px / 960px / 820px / 720px) ====== */

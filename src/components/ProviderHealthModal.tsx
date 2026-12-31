@@ -1,7 +1,8 @@
-import { useEffect } from 'react';
+import { useRef } from 'react';
 
 import { formatLocalDateTime } from '../api/legends';
 import type { OpenSourceTarget, ProviderHealth } from '../api/types';
+import { useModalDialog } from '../hooks/useModalDialog';
 
 interface ProviderHealthModalProps {
   open: boolean;
@@ -31,28 +32,26 @@ export function ProviderHealthModal({
   onClose,
   onOpenExternal,
 }: ProviderHealthModalProps) {
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useModalDialog(open, onClose, dialogRef);
 
   if (!open) return null;
 
   return (
     <div
       className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="数据来源健康状态"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="modal">
+      <div
+        className="modal"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="数据来源健康状态"
+      >
         <div className="card-header" style={{ marginBottom: 4 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>数据来源健康与能力边界</h3>

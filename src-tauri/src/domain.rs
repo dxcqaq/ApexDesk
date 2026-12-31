@@ -1,5 +1,6 @@
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::error::AppError;
 
@@ -46,6 +47,62 @@ pub fn validate_apexranked_slug(raw: &str) -> Result<&str, AppError> {
     Ok(cleaned)
 }
 
+const ALLOWED_MEDIA_HOSTS: &[&str] = &[
+    "api.mozambiquehe.re",
+    "apexlegendsstatus.com",
+    "apexranked.com",
+    "secure.download.dm.origin.com",
+    "drop-assets.ea.com",
+];
+
+pub fn is_allowed_media_url(url: &str) -> bool {
+    if url.is_empty() || url.bytes().any(|b| b.is_ascii_control()) {
+        return false;
+    }
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return false;
+    }
+    let Some(host) = parsed.host_str() else {
+        return false;
+    };
+    ALLOWED_MEDIA_HOSTS
+        .iter()
+        .any(|allowed| host.eq_ignore_ascii_case(allowed))
+}
+
+pub fn validate_bounded_id(label: &str, raw: &str, max_len: usize) -> Result<String, AppError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AppError::invalid_input(format!(
+            "{label}包含非法控制字符。"
+        )));
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::invalid_input(format!("{label}不能为空。")));
+    }
+    if trimmed.chars().count() > max_len {
+        return Err(AppError::invalid_input(format!(
+            "{label}长度超过 {max_len} 个字符上限。"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn ascii_fast_eq_icase(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a.to_lowercase() == b.to_lowercase()
+    }
+}
+
 pub fn format_rank_zh(rank_name: &str, div: i32, ladder_pos: i32) -> Option<String> {
     let trimmed = rank_name.trim();
     if trimmed.is_empty() {
@@ -58,22 +115,31 @@ pub fn format_rank_zh(rank_name: &str, div: i32, ladder_pos: i32) -> Option<Stri
         4 => "IV",
         _ => "",
     };
-    let zh = match trimmed.to_ascii_lowercase().as_str() {
-        "rookie" => "菜鸟",
-        "bronze" => "青铜",
-        "silver" => "白银",
-        "gold" => "黄金",
-        "platinum" => "白金",
-        "diamond" => "钻石",
-        "master" => return Some("大师".into()),
-        "apex predator" => {
-            if ladder_pos > 0 {
-                return Some(format!("Apex 猎杀者 #{ladder_pos}"));
-            }
-            return Some("Apex 猎杀者".into());
+    let zh = if trimmed.eq_ignore_ascii_case("rookie") {
+        "菜鸟"
+    } else if trimmed.eq_ignore_ascii_case("bronze") {
+        "青铜"
+    } else if trimmed.eq_ignore_ascii_case("silver") {
+        "白银"
+    } else if trimmed.eq_ignore_ascii_case("gold") {
+        "黄金"
+    } else if trimmed.eq_ignore_ascii_case("platinum") {
+        "白金"
+    } else if trimmed.eq_ignore_ascii_case("diamond") {
+        "钻石"
+    } else if trimmed.eq_ignore_ascii_case("master") {
+        return Some("大师".into());
+    } else if trimmed.eq_ignore_ascii_case("apex predator") {
+        if ladder_pos > 0 {
+            return Some(format!("Apex 猎杀者 #{ladder_pos}"));
         }
-        "unranked" | "no game this split" => return Some("未定级".into()),
-        _ => return Some(trimmed.to_string()),
+        return Some("Apex 猎杀者".into());
+    } else if trimmed.eq_ignore_ascii_case("unranked")
+        || trimmed.eq_ignore_ascii_case("no game this split")
+    {
+        return Some("未定级".into());
+    } else {
+        return Some(trimmed.to_string());
     };
     if roman.is_empty() {
         Some(zh.to_string())
@@ -105,11 +171,18 @@ impl Platform {
     }
 
     pub fn from_str_loose(s: &str) -> Self {
-        match s.trim().to_ascii_uppercase().as_str() {
-            "PS4" | "PS5" | "PLAYSTATION" => Self::Ps4,
-            "X1" | "XBOX" => Self::X1,
-            "SWITCH" | "NSW" => Self::Switch,
-            _ => Self::Pc,
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("PS4")
+            || t.eq_ignore_ascii_case("PS5")
+            || t.eq_ignore_ascii_case("PLAYSTATION")
+        {
+            Self::Ps4
+        } else if t.eq_ignore_ascii_case("X1") || t.eq_ignore_ascii_case("XBOX") {
+            Self::X1
+        } else if t.eq_ignore_ascii_case("SWITCH") || t.eq_ignore_ascii_case("NSW") {
+            Self::Switch
+        } else {
+            Self::Pc
         }
     }
 }
@@ -1297,5 +1370,56 @@ mod tests {
             Some("Apex 猎杀者 #12")
         );
         assert_eq!(format_rank_zh("Diamond", 4, -1).as_deref(), Some("钻石 IV"));
+    }
+
+    #[test]
+    fn enforces_media_url_csp_allowlist() {
+        for ok in [
+            "https://api.mozambiquehe.re/assets/ranks/apexpredator1.png",
+            "https://apexlegendsstatus.com/assets/icon.png",
+            "https://apexranked.com/static/av.jpg",
+            "https://secure.download.dm.origin.com/production/avatar/123.jpg",
+            "https://drop-assets.ea.com/images/seer.jpg",
+            "https://API.MOZAMBIQUEHE.RE/assets/icons/wraith.png",
+        ] {
+            assert!(is_allowed_media_url(ok), "expected allowed URL: {ok}");
+        }
+
+        for bad in [
+            "",
+            "http://api.mozambiquehe.re/assets/ranks/master1.png",
+            "https://cdn.example.com/av.png",
+            "https://api.mozambiquehe.re.evil.com/x.png",
+            "https://api.mozambiquehe.re:8443/x.png",
+            "https://user:pass@api.mozambiquehe.re/x.png",
+            "https://api.mozambiquehe.re/a\nb.png",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+        ] {
+            assert!(!is_allowed_media_url(bad), "expected rejected URL: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn validates_bounded_ids_and_ascii_fast_eq_icase() {
+        assert_eq!(
+            validate_bounded_id("标识", "  abc-123  ", 16).unwrap(),
+            "abc-123"
+        );
+        assert_eq!(
+            validate_bounded_id("标识", "段位中文", 4).unwrap(),
+            "段位中文"
+        );
+
+        for bad in ["", "   ", "bad\x07id", "bad\nid", "12345"] {
+            let err = validate_bounded_id("标识", bad, 4).unwrap_err();
+            assert_eq!(err.code, crate::error::ErrorCode::InvalidInput);
+        }
+
+        assert!(ascii_fast_eq_icase("AlphaPred", "alphapred"));
+        assert!(!ascii_fast_eq_icase("AlphaPred", "BetaPred"));
+        assert!(ascii_fast_eq_icase("我想气死你呢", "我想气死你呢"));
+        assert!(ascii_fast_eq_icase("ÜBER_Player", "über_player"));
+        assert!(!ascii_fast_eq_icase("ÜBER_Player", "other"));
     }
 }

@@ -1,3 +1,36 @@
+const EN_US_NUMBER_FMT = new Intl.NumberFormat('en-US');
+
+const ZH_DATETIME_SEC_FMT = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
+const ZH_DATETIME_YMD_HM_FMT = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const ZH_DATETIME_MD_HM_FMT = new Intl.DateTimeFormat('zh-CN', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+const MIDNIGHT_24_RE = / 24:/;
+const MULTI_SPACE_RE = /\s+/g;
+const UNDERSCORE_RE = /_/g;
+
 const LEGEND_ZH_MAP: Record<string, string> = {
   alter: '变幻',
   ash: '艾许',
@@ -74,13 +107,13 @@ export function formatDurationMmSs(seconds: number | null): string {
 
 export function formatThousands(val: number | null): string {
   if (val === null || !Number.isFinite(val)) return '未记录';
-  return val.toLocaleString('en-US');
+  return EN_US_NUMBER_FMT.format(val);
 }
 
 export function formatSignedRp(delta: number): string {
   if (!Number.isFinite(delta)) return '0';
-  if (delta > 0) return `+${delta.toLocaleString('en-US')}`;
-  if (delta < 0) return `−${Math.abs(delta).toLocaleString('en-US')}`;
+  if (delta > 0) return `+${EN_US_NUMBER_FMT.format(delta)}`;
+  if (delta < 0) return `−${EN_US_NUMBER_FMT.format(Math.abs(delta))}`;
   return '0';
 }
 
@@ -88,28 +121,14 @@ export function formatLocalDateTime(isoUtc: string | null): string {
   if (!isoUtc) return '未记录';
   const d = new Date(isoUtc);
   if (Number.isNaN(d.getTime())) return isoUtc;
-  return new Intl.DateTimeFormat('zh-CN', {
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  }).format(d);
+  return ZH_DATETIME_SEC_FMT.format(d).replace(MIDNIGHT_24_RE, ' 00:');
 }
 
 export function formatLocalTimeShort(isoUtc: string | null): string {
   if (!isoUtc) return '未记录';
   const d = new Date(isoUtc);
   if (Number.isNaN(d.getTime())) return isoUtc;
-  return new Intl.DateTimeFormat('zh-CN', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(d);
+  return ZH_DATETIME_MD_HM_FMT.format(d).replace(MIDNIGHT_24_RE, ' 00:');
 }
 
 const MONTH_INDEX_MAP: Record<string, number> = {
@@ -157,16 +176,9 @@ const TZ_OFFSET_HOURS: Record<string, number> = {
 };
 
 function formatZhLocalDate(d: Date, includeYear: boolean): string {
-  const formatted = new Intl.DateTimeFormat('zh-CN', {
-    ...(includeYear ? { year: 'numeric' as const } : {}),
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: false,
-  }).format(d);
+  const formatted = (includeYear ? ZH_DATETIME_YMD_HM_FMT : ZH_DATETIME_MD_HM_FMT).format(d);
   // Guard against older ICU runtimes emitting 24:xx for midnight with hour12: false
-  return formatted.replace(/ 24:/, ' 00:');
+  return formatted.replace(MIDNIGHT_24_RE, ' 00:');
 }
 
 const ISO_DATETIME_RE =
@@ -175,6 +187,10 @@ const SQL_UTC_DATETIME_RE =
   /^(\d{4})-(\d{2})-(\d{2})\s+(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?$/;
 const US_ENGLISH_TZ_RE =
   /^(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:,|\s+at)?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)\s+(PST|PDT|PT|MST|MDT|MT|CST|CDT|CT|EST|EDT|ET|UTC|GMT)$/i;
+const REL_JUST_NOW_RE = /^just\s+now$/i;
+const REL_LT_1M_RE = /^<\s*1\s*m(?:in(?:ute)?)?\s+ago$/i;
+const REL_AGO_RE =
+  /^(\d+)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?|d(?:ays?)?)\s+ago$/i;
 
 export function formatObservedTimeLocal(
   raw: string | null | undefined,
@@ -186,11 +202,9 @@ export function formatObservedTimeLocal(
   const fullDate = options?.fullDate === true;
 
   // Pattern D: Relative English times
-  if (/^just\s+now$/i.test(trimmed)) return '刚刚';
-  if (/^<\s*1\s*m(?:in(?:ute)?)?\s+ago$/i.test(trimmed)) return '不足1分钟前';
-  const relMatch = trimmed.match(
-    /^(\d+)\s*(s(?:ec(?:ond)?s?)?|m(?:in(?:ute)?s?)?|h(?:(?:ou)?rs?)?|d(?:ays?)?)\s+ago$/i,
-  );
+  if (REL_JUST_NOW_RE.test(trimmed)) return '刚刚';
+  if (REL_LT_1M_RE.test(trimmed)) return '不足1分钟前';
+  const relMatch = trimmed.match(REL_AGO_RE);
   if (relMatch) {
     const amount = relMatch[1];
     const unitRaw = relMatch[2]?.toLowerCase() ?? '';
@@ -308,13 +322,15 @@ export function formatObservedTimeLocal(
 
 const DURATION_TOKENS_RE =
   /^(?:(\d+)\s*(?:d|days?)\s*)?(?:(\d+)\s*(?:h|hrs?|hours?)\s*)?(?:(\d+)\s*(?:m|mins?|minutes?)\s*)?(?:(\d+)\s*(?:s|secs?|seconds?))?$/i;
+const DUR_LT_1M_RE = /^<\s*1\s*m(?:in(?:ute)?)?$/i;
+const DUR_LT_1S_RE = /^<\s*1\s*s(?:ec(?:ond)?)?$/i;
 
 export function formatDurationTextZh(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
   const trimmed = raw.trim();
 
-  if (/^<\s*1\s*m(?:in(?:ute)?)?$/i.test(trimmed)) return '不足1分钟';
-  if (/^<\s*1\s*s(?:ec(?:ond)?)?$/i.test(trimmed)) return '不足1秒';
+  if (DUR_LT_1M_RE.test(trimmed)) return '不足1分钟';
+  if (DUR_LT_1S_RE.test(trimmed)) return '不足1秒';
 
   const m = trimmed.match(DURATION_TOKENS_RE);
   if (!m || (!m[1] && !m[2] && !m[3] && !m[4])) {
@@ -461,7 +477,7 @@ const TRACKER_SUFFIX_FALLBACKS: Array<[RegExp, string]> = [
 
 export function translateTrackerLabel(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
   const key = normalized.toLowerCase();
 
   const exact = TRACKER_ZH_MAP[key];
@@ -469,7 +485,7 @@ export function translateTrackerLabel(raw: string | null | undefined): string {
 
   // Handle snake_case keys if passed from raw API fields (e.g. br_kills)
   if (key.includes('_')) {
-    const spaced = key.replace(/_/g, ' ').replace(/\s+/g, ' ').trim();
+    const spaced = key.replace(UNDERSCORE_RE, ' ').replace(MULTI_SPACE_RE, ' ').trim();
     const fromSpaced = TRACKER_ZH_MAP[spaced];
     if (fromSpaced) return fromSpaced;
   }
@@ -477,7 +493,7 @@ export function translateTrackerLabel(raw: string | null | undefined): string {
   const seasonMatch = normalized.match(SEASON_TRACKER_RE);
   if (seasonMatch && seasonMatch[1] && seasonMatch[2]) {
     const seasonNum = seasonMatch[1];
-    const metric = seasonMatch[2].toLowerCase().replace(/\s+/g, ' ');
+    const metric = seasonMatch[2].toLowerCase().replace(MULTI_SPACE_RE, ' ');
     switch (metric) {
       case 'kills':
         return `S${seasonNum} 击杀`;
@@ -583,51 +599,61 @@ const BADGE_EXACT_ZH_MAP: Record<string, string> = {
   wrath: '高伤双锤',
 };
 
+const BADGE_RANKED_SEASON_RE =
+  /^You['’]re\s+Tiering\s+Me\s+Apart:\s*Ranked\s+Season\s+(\d+)$/i;
+const BADGE_MASTERY_RE = /^(.+)\s+Mastery$/i;
+const BADGE_WAKE_RE = /^.+['’]s\s+wake$/i;
+const BADGE_20K_WAKE_RE = /^20\s*kills?\s+wake$/i;
+const BADGE_WRATH_RE = /^.+['’]s\s+wrath$/i;
+const BADGE_DMG_WRATH_RE = /^\d+k\s*(?:damage\s+)?wrath$/i;
+const BADGE_PRED_SEASON_RE = /^Apex\s+Predator\s+(S\d+)$/i;
+const BADGE_ACCT_LEVEL_RE = /^Account\s+Level\s+(\d+)$/i;
+const BADGE_TEAMWORK_RE = /^Team\s*Work\s+(.+)$/i;
+const BADGE_FLAWLESS_RE = /^Flawless\s+Victory\s+(.+)$/i;
+
 export function translateBadgeName(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
   const key = normalized.toLowerCase();
 
   const exact = BADGE_EXACT_ZH_MAP[key];
   if (exact) return exact;
 
-  const rankedSeasonMatch = normalized.match(
-    /^You['’]re\s+Tiering\s+Me\s+Apart:\s*Ranked\s+Season\s+(\d+)$/i,
-  );
+  const rankedSeasonMatch = normalized.match(BADGE_RANKED_SEASON_RE);
   if (rankedSeasonMatch?.[1]) {
     return `S${rankedSeasonMatch[1]} 排位段位徽章`;
   }
 
-  const masteryMatch = normalized.match(/^(.+)\s+Mastery$/i);
+  const masteryMatch = normalized.match(BADGE_MASTERY_RE);
   if (masteryMatch?.[1]) {
     const weaponRaw = masteryMatch[1].trim();
     const weaponZh = WEAPON_ZH_MAP[weaponRaw.toLowerCase()] ?? weaponRaw;
     return `${weaponZh}精通`;
   }
 
-  if (/^.+['’]s\s+wake$/i.test(normalized) || /^20\s*kills?\s+wake$/i.test(normalized)) {
+  if (BADGE_WAKE_RE.test(normalized) || BADGE_20K_WAKE_RE.test(normalized)) {
     return '20 杀骷髅海';
   }
-  if (/^.+['’]s\s+wrath$/i.test(normalized) || /^\d+k\s*(?:damage\s+)?wrath$/i.test(normalized)) {
+  if (BADGE_WRATH_RE.test(normalized) || BADGE_DMG_WRATH_RE.test(normalized)) {
     return '高伤双锤';
   }
 
-  const predSeasonMatch = normalized.match(/^Apex\s+Predator\s+(S\d+)$/i);
+  const predSeasonMatch = normalized.match(BADGE_PRED_SEASON_RE);
   if (predSeasonMatch?.[1]) {
     return `Apex 猎杀者 ${predSeasonMatch[1].toUpperCase()}`;
   }
 
-  const acctLevelMatch = normalized.match(/^Account\s+Level\s+(\d+)$/i);
+  const acctLevelMatch = normalized.match(BADGE_ACCT_LEVEL_RE);
   if (acctLevelMatch?.[1]) {
     return `账号等级徽章 ${acctLevelMatch[1]}`;
   }
 
-  const teamWorkMatch = normalized.match(/^Team\s*Work\s+(.+)$/i);
+  const teamWorkMatch = normalized.match(BADGE_TEAMWORK_RE);
   if (teamWorkMatch?.[1]) {
     return `团队协作 ${teamWorkMatch[1]}`;
   }
 
-  const flawlessMatch = normalized.match(/^Flawless\s+Victory\s+(.+)$/i);
+  const flawlessMatch = normalized.match(BADGE_FLAWLESS_RE);
   if (flawlessMatch?.[1]) {
     return `无瑕胜利 ${flawlessMatch[1]}`;
   }
@@ -676,24 +702,26 @@ const SESSION_STATUS_ZH_MAP: Record<string, string> = {
   completed: '已结束',
 };
 
+const SPLIT_SEASON_RE =
+  /^(?:Season\s*|S)(\d+)(?:\s*[·•\-/|]\s*|\s+)Split\s*(\d+)$/i;
+const SEASON_ONLY_RE = /^Season\s*(\d+)$/i;
+
 export function translateSessionStatus(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
   return SESSION_STATUS_ZH_MAP[normalized.toLowerCase()] ?? normalized;
 }
 
 export function translateSplitLabel(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
 
-  const splitMatch = normalized.match(
-    /^(?:Season\s*|S)(\d+)(?:\s*[·•\-/|]\s*|\s+)Split\s*(\d+)$/i,
-  );
+  const splitMatch = normalized.match(SPLIT_SEASON_RE);
   if (splitMatch?.[1] && splitMatch[2]) {
     return `S${splitMatch[1]} 第 ${splitMatch[2]} 赛段`;
   }
 
-  const seasonOnlyMatch = normalized.match(/^Season\s*(\d+)$/i);
+  const seasonOnlyMatch = normalized.match(SEASON_ONLY_RE);
   if (seasonOnlyMatch?.[1]) {
     return `S${seasonOnlyMatch[1]} 赛季`;
   }
@@ -719,14 +747,22 @@ const GAME_MODE_ZH_MAP: Record<string, string> = {
   wildcard: '百变模式',
 };
 
+const PRESENCE_RANKED_PAREN_RE = /^in\s+(?:a\s+)?ranked\s+match\s*\(([^)]+)\)$/i;
+const PRESENCE_RANKED_RE = /^in\s+(?:a\s+)?ranked\s+match(?:\s+(.+))?$/i;
+const PRESENCE_MATCH_PAREN_RE = /^in\s+(?:a\s+)?match\s*\(([^)]+)\)$/i;
+const PRESENCE_MATCH_RE = /^in\s+(?:a\s+)?match(?:\s+(.+))?$/i;
+const PRESENCE_LOBBY_PAREN_RE = /^in\s+(?:the\s+)?lobby\s*\(([^)]+)\)$/i;
+const PRESENCE_LOBBY_RE = /^in\s+(?:the\s+)?lobby(?:\s+(.+))?$/i;
+const PRESENCE_COMPOSITE_RE = /^(游戏中|排位游戏中|在线|大厅中|离线)\s*[·•]\s*(.+)$/;
+
 export function translateGameMode(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
   return GAME_MODE_ZH_MAP[normalized.toLowerCase()] ?? normalized;
 }
 
 function translatePresenceFragment(fragment: string): string | null {
-  const s = fragment.trim().replace(/\s+/g, ' ');
+  const s = fragment.trim().replace(MULTI_SPACE_RE, ' ');
   const lower = s.toLowerCase();
 
   if (lower === 'offline') return '离线';
@@ -734,12 +770,12 @@ function translatePresenceFragment(fragment: string): string | null {
   if (lower === 'no recent activity') return '离线 / 无近期活动';
   if (lower === 'away') return '离开';
 
-  const rankedParen = s.match(/^in\s+(?:a\s+)?ranked\s+match\s*\(([^)]+)\)$/i);
+  const rankedParen = s.match(PRESENCE_RANKED_PAREN_RE);
   if (rankedParen?.[1]) {
     return `排位游戏中 (${rankedParen[1].trim()})`;
   }
 
-  const rankedMatch = s.match(/^in\s+(?:a\s+)?ranked\s+match(?:\s+(.+))?$/i);
+  const rankedMatch = s.match(PRESENCE_RANKED_RE);
   if (rankedMatch) {
     if (rankedMatch[1]) {
       return `排位游戏中 · ${formatDurationTextZh(rankedMatch[1])}`;
@@ -747,12 +783,12 @@ function translatePresenceFragment(fragment: string): string | null {
     return '排位游戏中';
   }
 
-  const matchParen = s.match(/^in\s+(?:a\s+)?match\s*\(([^)]+)\)$/i);
+  const matchParen = s.match(PRESENCE_MATCH_PAREN_RE);
   if (matchParen?.[1]) {
     return `游戏中 (${matchParen[1].trim()})`;
   }
 
-  const inMatch = s.match(/^in\s+(?:a\s+)?match(?:\s+(.+))?$/i);
+  const inMatch = s.match(PRESENCE_MATCH_RE);
   if (inMatch) {
     if (inMatch[1]) {
       return `游戏中 · ${formatDurationTextZh(inMatch[1])}`;
@@ -760,12 +796,12 @@ function translatePresenceFragment(fragment: string): string | null {
     return '游戏中';
   }
 
-  const lobbyParen = s.match(/^in\s+(?:the\s+)?lobby\s*\(([^)]+)\)$/i);
+  const lobbyParen = s.match(PRESENCE_LOBBY_PAREN_RE);
   if (lobbyParen?.[1]) {
     return `大厅中 (${lobbyParen[1].trim()})`;
   }
 
-  const inLobby = s.match(/^in\s+(?:the\s+)?lobby(?:\s+(.+))?$/i);
+  const inLobby = s.match(PRESENCE_LOBBY_RE);
   if (inLobby) {
     if (inLobby[1]) {
       return `大厅中 · ${formatDurationTextZh(inLobby[1])}`;
@@ -778,15 +814,13 @@ function translatePresenceFragment(fragment: string): string | null {
 
 export function translatePresenceText(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
-  const normalized = raw.trim().replace(/\s+/g, ' ');
+  const normalized = raw.trim().replace(MULTI_SPACE_RE, ' ');
 
   const direct = translatePresenceFragment(normalized);
   if (direct !== null) return direct;
 
   // Handle composite strings like "游戏中 · In a match (10:20)" without duplicating status prefix
-  const composite = normalized.match(
-    /^(游戏中|排位游戏中|在线|大厅中|离线)\s*[·•]\s*(.+)$/,
-  );
+  const composite = normalized.match(PRESENCE_COMPOSITE_RE);
   if (composite?.[1] && composite[2]) {
     const translatedRest = translatePresenceFragment(composite[2]);
     if (translatedRest !== null) {
@@ -813,6 +847,8 @@ export function translateBanReason(raw: string | null | undefined): string {
   return BAN_REASON_ZH_MAP[trimmed.toLowerCase()] ?? trimmed;
 }
 
+const TIER_DIVISION_RE = /\b(IV|III|II|I|[1-4])\b/i;
+
 export function formatTierZh(raw: string | null | undefined): string {
   if (!raw || !raw.trim()) return '未记录';
   const trimmed = raw.trim();
@@ -820,7 +856,7 @@ export function formatTierZh(raw: string | null | undefined): string {
   if (lower.includes('predator')) return 'Apex 猎杀者';
   if (lower.includes('master')) return '大师';
 
-  const divMatch = trimmed.match(/\b(IV|III|II|I|[1-4])\b/i);
+  const divMatch = trimmed.match(TIER_DIVISION_RE);
   const divSuffix = divMatch?.[1] ? ` ${divMatch[1].toUpperCase()}` : '';
 
   if (lower.includes('diamond')) return `钻石${divSuffix}`;

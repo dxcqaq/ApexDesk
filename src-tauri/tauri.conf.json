@@ -21,11 +21,12 @@
         "resizable": true,
         "fullscreen": false,
         "center": true,
-        "theme": "Dark"
+        "theme": "Dark",
+        "backgroundColor": "#090a0e"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; img-src 'self' data: blob: https://api.mozambiquehe.re https://apexlegendsstatus.com https://apexranked.com https://secure.download.dm.origin.com https://drop-assets.ea.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost"
+      "csp": "default-src 'self'; img-src 'self' data: blob: https://api.mozambiquehe.re https://apexlegendsstatus.com https://apexranked.com https://secure.download.dm.origin.com https://drop-assets.ea.com; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'self'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'"
     }
   },
   "bundle": {

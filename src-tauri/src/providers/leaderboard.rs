@@ -6,11 +6,11 @@ use serde_json::Value;
 use url::Url;
 
 use crate::domain::{
-    encode_path_segment, validate_apexranked_slug, CardOrigin, DataNamespace, EvidenceItem,
-    GrindSession, History, LeaderboardEntry, LeaderboardPage, LiveLobbiesSnapshot, LiveLobby,
-    LiveSquadMatch, LobbyMember, PartyStat, Platform, PlayerRef, RankedCard, RankedLegendStat,
-    RankedOverview, RealtimePresence, SearchSuggestion, Snapshot, SourceId, SplitFinish,
-    SquadStatus, Teammates, SCHEMA_VERSION,
+    ascii_fast_eq_icase, encode_path_segment, is_allowed_media_url, validate_apexranked_slug,
+    CardOrigin, DataNamespace, EvidenceItem, GrindSession, History, LeaderboardEntry,
+    LeaderboardPage, LiveLobbiesSnapshot, LiveLobby, LiveSquadMatch, LobbyMember, PartyStat,
+    Platform, PlayerRef, RankedCard, RankedLegendStat, RankedOverview, RealtimePresence,
+    SearchSuggestion, Snapshot, SourceId, SplitFinish, SquadStatus, Teammates, SCHEMA_VERSION,
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
@@ -185,7 +185,8 @@ pub fn parse_apexranked_leaderboard_html(
             .select(&sel.avatar)
             .next()
             .and_then(|el| el.value().attr("src"))
-            .filter(|s| s.starts_with("https://"))
+            .map(str::trim)
+            .filter(|s| is_allowed_media_url(s))
             .map(ToString::to_string);
 
         let legend = row.select(&sel.sub).next().and_then(|sub| {
@@ -328,7 +329,8 @@ pub fn parse_apexranked_player_html(
         .select(&sel.hero_av)
         .next()
         .and_then(|el| el.value().attr("src"))
-        .filter(|s| s.starts_with("https://"))
+        .map(str::trim)
+        .filter(|s| is_allowed_media_url(s))
         .map(ToString::to_string);
 
     let mut tier_raw = String::new();
@@ -354,22 +356,22 @@ pub fn parse_apexranked_player_html(
                 .split_whitespace()
                 .next()
                 .and_then(parse_u32_clean);
-        } else if txt.to_ascii_lowercase().starts_with("season ") {
-            let nums: Vec<u32> = txt
-                .split_whitespace()
-                .filter_map(|w| w.parse::<u32>().ok())
-                .collect();
-            if let Some(&s) = nums.first() {
+        } else if txt.len() >= 7
+            && txt.is_char_boundary(7)
+            && txt[..7].eq_ignore_ascii_case("season ")
+        {
+            let mut nums = txt.split_whitespace().filter_map(|w| w.parse::<u32>().ok());
+            if let Some(s) = nums.next() {
                 season = Some(s);
             }
-            if let Some(&sp_n) = nums.get(1) {
+            if let Some(sp_n) = nums.next() {
                 split = Some(sp_n);
             }
         }
     }
 
     let rank = match (tier_raw.is_empty(), ladder_pos) {
-        (false, Some(pos)) if tier_raw.to_ascii_lowercase().contains("predator") => {
+        (false, Some(pos)) if find_ascii_icase(&tier_raw, "predator").is_some() => {
             Some(format!("Apex 猎杀者 #{pos}"))
         }
         (false, _) => Some(translate_tier(&tier_raw)),
@@ -379,9 +381,10 @@ pub fn parse_apexranked_player_html(
 
     let realtime = doc.select(&sel.presence).next().map(|el| {
         let txt = el.text().collect::<String>().trim().to_string();
-        let low = txt.to_ascii_lowercase();
-        let is_in_game = low.contains("match");
-        let is_online = is_in_game || low.contains("lobby") || low.contains("online");
+        let is_in_game = find_ascii_icase(&txt, "match").is_some();
+        let is_online = is_in_game
+            || find_ascii_icase(&txt, "lobby").is_some()
+            || find_ascii_icase(&txt, "online").is_some();
         RealtimePresence {
             is_online,
             is_in_game,
@@ -393,29 +396,32 @@ pub fn parse_apexranked_player_html(
     // Parse live ranked match table (.pl2-tbl--games tbody tr)
     let mut cards: Vec<RankedCard> = Vec::new();
     for tr in doc.select(&sel.games_tr).take(25) {
-        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
-        if tds.len() < 4 {
+        let mut tds = tr.select(&sel.td);
+        let (Some(td0), Some(td1), Some(td2), Some(td3)) =
+            (tds.next(), tds.next(), tds.next(), tds.next())
+        else {
             continue;
-        }
-        let observed_label = Some(clean_cell_text(tds[0])).filter(|s| !s.is_empty());
-        let legend = extract_legend_cell_name(tds[1], &sel.lg_name);
-        let legend_icon_url = tds[1]
+        };
+        let observed_label = Some(clean_cell_text(td0)).filter(|s| !s.is_empty());
+        let legend = extract_legend_cell_name(td1, &sel.lg_name);
+        let legend_icon_url = td1
             .select(&sel.lg_img)
             .next()
             .and_then(|el| el.value().attr("src"))
-            .filter(|s| s.starts_with("https://"))
+            .map(str::trim)
+            .filter(|s| is_allowed_media_url(s))
             .map(ToString::to_string);
-        let Some(rp_delta) = parse_signed_i32_inside(&clean_cell_text(tds[2])) else {
+        let Some(rp_delta) = parse_signed_i32_inside(&clean_cell_text(td2)) else {
             continue;
         };
-        let rp_after = parse_u32_clean(&clean_cell_text(tds[3]));
+        let rp_after = parse_u32_clean(&clean_cell_text(td3));
         let party = tds
-            .get(4)
-            .map(|td| clean_cell_text(*td))
+            .next()
+            .map(clean_cell_text)
             .filter(|s| !s.is_empty() && s != "—");
         let map = tds
-            .get(5)
-            .map(|td| clean_cell_text(*td))
+            .next()
+            .map(clean_cell_text)
             .filter(|s| !s.is_empty() && s != "—");
 
         cards.push(RankedCard {
@@ -464,12 +470,13 @@ pub fn parse_apexranked_player_html(
     };
 
     let rank_img_url = if rank.as_deref().unwrap_or("").contains("猎杀") {
-        Some("https://api.mozambiquehe.re/assets/ranks/apexpredator1.png".into())
+        Some("https://api.mozambiquehe.re/assets/ranks/apexpredator1.png".to_string())
     } else if rank.as_deref().unwrap_or("").contains("大师") {
-        Some("https://api.mozambiquehe.re/assets/ranks/master1.png".into())
+        Some("https://api.mozambiquehe.re/assets/ranks/master1.png".to_string())
     } else {
         None
-    };
+    }
+    .filter(|s| is_allowed_media_url(s));
 
     Ok(Snapshot {
         schema_version: SCHEMA_VERSION,
@@ -613,7 +620,7 @@ pub fn parse_live_lobbies_json(
                                     let rp = json_u32(m, "rp").unwrap_or(0);
                                     let legend = json_str(m, "character_name")
                                         .or_else(|| json_str(m, "legend"));
-                                    let squad_group = json_u32(m, "squad_group");
+                                    let squad_group = json_u32(m, "squad_group").filter(|&g| g > 0);
                                     let profile_slug = json_str(m, "url")
                                         .or_else(|| json_str(m, "profile_slug"))
                                         .or_else(|| json_str(m, "slug"))
@@ -766,9 +773,9 @@ pub fn find_live_squad_for_player(
     lobbies: &LiveLobbiesSnapshot,
     candidate_names: &[&str],
 ) -> Option<LiveSquadMatch> {
-    let targets: Vec<String> = candidate_names
+    let targets: Vec<&str> = candidate_names
         .iter()
-        .map(|s| s.trim().to_lowercase())
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
     if targets.is_empty() {
@@ -776,8 +783,10 @@ pub fn find_live_squad_for_player(
     }
     for lobby in &lobbies.lobbies {
         if let Some((self_idx, self_member)) = lobby.members.iter().enumerate().find(|(_, m)| {
-            let member_lower = m.name.trim().to_lowercase();
-            targets.contains(&member_lower)
+            let member_name = m.name.trim();
+            targets
+                .iter()
+                .any(|target| ascii_fast_eq_icase(member_name, target))
         }) {
             let my_group = self_member.squad_group;
             let mut squadmates = Vec::new();
@@ -817,45 +826,49 @@ fn parse_ranked_overview(doc: &Html, sel: &LeaderboardSelectors) -> Option<Ranke
 
     for card in doc.select(&sel.tele_card) {
         let full_text = clean_cell_text(card);
-        let low = full_text.to_ascii_lowercase();
         let val_text = extract_tele_card_value(card, &sel.tele_val, &sel.tele_child, &full_text);
 
-        if low.contains("above the live cutoff")
-            || low.contains("below the live cutoff")
-            || low.contains("vs current")
-            || low.contains("cutoff")
-            || low.contains("buffer")
+        if find_ascii_icase(&full_text, "above the live cutoff").is_some()
+            || find_ascii_icase(&full_text, "below the live cutoff").is_some()
+            || find_ascii_icase(&full_text, "vs current").is_some()
+            || find_ascii_icase(&full_text, "cutoff").is_some()
+            || find_ascii_icase(&full_text, "buffer").is_some()
         {
             if let Some(mut v) = parse_signed_i32_inside(&val_text) {
-                if low.contains("below") && v > 0 {
+                if find_ascii_icase(&full_text, "below").is_some() && v > 0 {
                     v = -v;
                 }
                 pred_buffer_rp = Some(v);
             }
-        } else if low.contains("best") {
+        } else if find_ascii_icase(&full_text, "best").is_some() {
             best_game = parse_signed_i32_inside(&val_text);
-        } else if low.contains("worst") {
+        } else if find_ascii_icase(&full_text, "worst").is_some() {
             worst_game = parse_signed_i32_inside(&val_text);
-        } else if low.contains("net") || (low.contains("7d") && low.contains("rp")) {
+        } else if find_ascii_icase(&full_text, "net").is_some()
+            || (find_ascii_icase(&full_text, "7d").is_some()
+                && find_ascii_icase(&full_text, "rp").is_some())
+        {
             net_rp_7d = parse_signed_i32_inside(&val_text);
-        } else if low.contains("game") || low.contains("match") {
+        } else if find_ascii_icase(&full_text, "game").is_some()
+            || find_ascii_icase(&full_text, "match").is_some()
+        {
             games_7d = parse_u32_clean(&val_text);
         }
     }
 
     if pred_buffer_rp.is_none() {
+        let mut probe_buf = String::with_capacity(140);
         for el in doc.select(&sel.cutoff_probe) {
-            let Some(txt) = bounded_cell_text(el, 140) else {
+            if !fill_bounded_cell_text(el, 140, &mut probe_buf) {
                 continue;
-            };
-            let low = txt.to_ascii_lowercase();
-            if low.contains("above the live cutoff")
-                || low.contains("below the live cutoff")
-                || low.contains("vs current")
+            }
+            if find_ascii_icase(&probe_buf, "above the live cutoff").is_some()
+                || find_ascii_icase(&probe_buf, "below the live cutoff").is_some()
+                || find_ascii_icase(&probe_buf, "vs current").is_some()
             {
-                let cleaned = strip_non_value_tokens(&txt);
+                let cleaned = strip_non_value_tokens(&probe_buf);
                 if let Some(mut v) = parse_signed_i32_inside(&cleaned) {
-                    if low.contains("below") && v > 0 {
+                    if find_ascii_icase(&probe_buf, "below").is_some() && v > 0 {
                         v = -v;
                     }
                     pred_buffer_rp = Some(v);
@@ -891,8 +904,11 @@ fn extract_tele_card_value(
 ) -> String {
     for el in card.select(val_sel) {
         let txt = clean_cell_text(el);
-        if !txt.is_empty() && parse_signed_i32_inside(&strip_non_value_tokens(&txt)).is_some() {
-            return strip_non_value_tokens(&txt);
+        if !txt.is_empty() {
+            let cleaned = strip_non_value_tokens(&txt);
+            if parse_signed_i32_inside(&cleaned).is_some() {
+                return cleaned;
+            }
         }
     }
     for el in card.select(child_sel) {
@@ -912,41 +928,63 @@ fn extract_tele_card_value(
 }
 
 fn strip_non_value_tokens(raw: &str) -> String {
-    raw.split_whitespace()
-        .filter(|tok| {
-            let trimmed =
-                tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ','));
-            let low = trimmed.to_ascii_lowercase();
-            if low.starts_with('#') {
-                return false;
-            }
-            if matches!(low.as_str(), "7d" | "7-day" | "24h" | "30d" | "14d") {
-                return false;
-            }
-            true
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(raw.len());
+    for tok in raw.split_whitespace() {
+        let trimmed = tok.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | ':' | ','));
+        if trimmed.starts_with('#')
+            || trimmed.eq_ignore_ascii_case("7d")
+            || trimmed.eq_ignore_ascii_case("7-day")
+            || trimmed.eq_ignore_ascii_case("24h")
+            || trimmed.eq_ignore_ascii_case("30d")
+            || trimmed.eq_ignore_ascii_case("14d")
+        {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    out
 }
 
 fn parse_grind_sessions(doc: &Html, sel: &LeaderboardSelectors) -> Vec<GrindSession> {
     let mut out = Vec::new();
     for tr in doc.select(&sel.sess_tr) {
-        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
-        if tds.len() < 8 {
+        let mut tds = tr.select(&sel.td);
+        let (
+            Some(td0),
+            Some(td1),
+            Some(td2),
+            Some(td3),
+            Some(td4),
+            Some(td5),
+            Some(td6),
+            Some(td7),
+        ) = (
+            tds.next(),
+            tds.next(),
+            tds.next(),
+            tds.next(),
+            tds.next(),
+            tds.next(),
+            tds.next(),
+            tds.next(),
+        )
+        else {
             continue;
-        }
-        let started_label = clean_cell_text(tds[0]);
+        };
+        let started_label = clean_cell_text(td0);
         if started_label.is_empty() {
             continue;
         }
-        let games = parse_u32_clean(&clean_cell_text(tds[1])).unwrap_or(0);
-        let net_rp = parse_signed_i32_inside(&clean_cell_text(tds[2])).unwrap_or(0);
-        let pos_neg_label = clean_cell_text(tds[3]);
-        let best_gain = parse_signed_i32_inside(&clean_cell_text(tds[4])).unwrap_or(0);
-        let worst_loss = parse_signed_i32_inside(&clean_cell_text(tds[5])).unwrap_or(0);
-        let length_label = clean_cell_text(tds[6]);
-        let status = clean_cell_text(tds[7]);
+        let games = parse_u32_clean(&clean_cell_text(td1)).unwrap_or(0);
+        let net_rp = parse_signed_i32_inside(&clean_cell_text(td2)).unwrap_or(0);
+        let pos_neg_label = clean_cell_text(td3);
+        let best_gain = parse_signed_i32_inside(&clean_cell_text(td4)).unwrap_or(0);
+        let worst_loss = parse_signed_i32_inside(&clean_cell_text(td5)).unwrap_or(0);
+        let length_label = clean_cell_text(td6);
+        let status = clean_cell_text(td7);
 
         out.push(GrindSession {
             started_label,
@@ -965,17 +1003,19 @@ fn parse_grind_sessions(doc: &Html, sel: &LeaderboardSelectors) -> Vec<GrindSess
 fn parse_ranked_legends(doc: &Html, sel: &LeaderboardSelectors) -> Vec<RankedLegendStat> {
     let mut out = Vec::new();
     for tr in doc.select(&sel.legends_tr) {
-        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
-        if tds.len() < 5 {
-            continue;
-        }
-        let Some(legend) = extract_legend_cell_name(tds[0], &sel.lg_name) else {
+        let mut tds = tr.select(&sel.td);
+        let (Some(td0), Some(td1), Some(td2), Some(td3), Some(td4)) =
+            (tds.next(), tds.next(), tds.next(), tds.next(), tds.next())
+        else {
             continue;
         };
-        let games = parse_u32_clean(&clean_cell_text(tds[1])).unwrap_or(0);
-        let share_label = clean_share_percent(&clean_cell_text(tds[2]));
-        let net_rp = parse_signed_i32_inside(&clean_cell_text(tds[3])).unwrap_or(0);
-        let avg_rp = parse_signed_i32_inside(&clean_cell_text(tds[4])).unwrap_or(0);
+        let Some(legend) = extract_legend_cell_name(td0, &sel.lg_name) else {
+            continue;
+        };
+        let games = parse_u32_clean(&clean_cell_text(td1)).unwrap_or(0);
+        let share_label = clean_share_percent(&clean_cell_text(td2));
+        let net_rp = parse_signed_i32_inside(&clean_cell_text(td3)).unwrap_or(0);
+        let avg_rp = parse_signed_i32_inside(&clean_cell_text(td4)).unwrap_or(0);
         out.push(RankedLegendStat {
             legend,
             games,
@@ -990,18 +1030,20 @@ fn parse_ranked_legends(doc: &Html, sel: &LeaderboardSelectors) -> Vec<RankedLeg
 fn parse_party_breakdown(doc: &Html, sel: &LeaderboardSelectors) -> Vec<PartyStat> {
     let mut out = Vec::new();
     for tr in doc.select(&sel.party_tr) {
-        let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
-        if tds.len() < 5 {
+        let mut tds = tr.select(&sel.td);
+        let (Some(td0), Some(td1), Some(td2), Some(td3), Some(td4)) =
+            (tds.next(), tds.next(), tds.next(), tds.next(), tds.next())
+        else {
             continue;
-        }
-        let party = clean_cell_text(tds[0]);
+        };
+        let party = clean_cell_text(td0);
         if party.is_empty() {
             continue;
         }
-        let games = parse_u32_clean(&clean_cell_text(tds[1])).unwrap_or(0);
-        let share_label = clean_share_percent(&clean_cell_text(tds[2]));
-        let net_rp = parse_signed_i32_inside(&clean_cell_text(tds[3])).unwrap_or(0);
-        let avg_rp = parse_signed_i32_inside(&clean_cell_text(tds[4])).unwrap_or(0);
+        let games = parse_u32_clean(&clean_cell_text(td1)).unwrap_or(0);
+        let share_label = clean_share_percent(&clean_cell_text(td2));
+        let net_rp = parse_signed_i32_inside(&clean_cell_text(td3)).unwrap_or(0);
+        let avg_rp = parse_signed_i32_inside(&clean_cell_text(td4)).unwrap_or(0);
         out.push(PartyStat {
             party,
             games,
@@ -1050,9 +1092,8 @@ fn parse_split_finishes(doc: &Html, sel: &LeaderboardSelectors) -> Vec<SplitFini
             .select(&sel.th)
             .next()
             .map(|th| {
-                clean_cell_text(th)
-                    .to_ascii_lowercase()
-                    .starts_with("split")
+                let txt = clean_cell_text(th);
+                txt.len() >= 5 && txt.is_char_boundary(5) && txt[..5].eq_ignore_ascii_case("split")
             })
             .unwrap_or(false);
 
@@ -1061,9 +1102,8 @@ fn parse_split_finishes(doc: &Html, sel: &LeaderboardSelectors) -> Vec<SplitFini
             .and_then(ElementRef::wrap)
             .map(|parent| {
                 parent.select(&sel.split_heading).any(|h| {
-                    clean_cell_text(h)
-                        .to_ascii_lowercase()
-                        .contains("split finish")
+                    let txt = clean_cell_text(h);
+                    find_ascii_icase(&txt, "split finish").is_some()
                 })
             })
             .unwrap_or(false);
@@ -1072,39 +1112,47 @@ fn parse_split_finishes(doc: &Html, sel: &LeaderboardSelectors) -> Vec<SplitFini
             continue;
         }
 
-        let rows: Vec<ElementRef<'_>> = {
-            let body_rows: Vec<ElementRef<'_>> = table.select(&sel.tbody_tr).collect();
-            if body_rows.is_empty() {
-                table.select(&sel.tr).collect()
-            } else {
-                body_rows
+        let mut body_rows = table.select(&sel.tbody_tr).peekable();
+        if body_rows.peek().is_some() {
+            for tr in body_rows {
+                push_split_finish_row(tr, sel, &mut out);
             }
-        };
-
-        for tr in rows {
-            let tds: Vec<ElementRef<'_>> = tr.select(&sel.td).collect();
-            if tds.len() < 4 {
-                continue;
+        } else {
+            for tr in table.select(&sel.tr) {
+                push_split_finish_row(tr, sel, &mut out);
             }
-            let split_label = clean_cell_text(tds[0]);
-            if split_label.is_empty() {
-                continue;
-            }
-            let rp = parse_u32_clean(&clean_cell_text(tds[1])).unwrap_or(0);
-            let position_label = clean_cell_text(tds[2]);
-            let last_seen_utc = clean_cell_text(tds[3]);
-            out.push(SplitFinish {
-                split_label,
-                rp,
-                position_label,
-                last_seen_utc,
-            });
         }
         if !out.is_empty() {
             break;
         }
     }
     out
+}
+
+fn push_split_finish_row(
+    tr: ElementRef<'_>,
+    sel: &LeaderboardSelectors,
+    out: &mut Vec<SplitFinish>,
+) {
+    let mut tds = tr.select(&sel.td);
+    let (Some(td0), Some(td1), Some(td2), Some(td3)) =
+        (tds.next(), tds.next(), tds.next(), tds.next())
+    else {
+        return;
+    };
+    let split_label = clean_cell_text(td0);
+    if split_label.is_empty() {
+        return;
+    }
+    let rp = parse_u32_clean(&clean_cell_text(td1)).unwrap_or(0);
+    let position_label = clean_cell_text(td2);
+    let last_seen_utc = clean_cell_text(td3);
+    out.push(SplitFinish {
+        split_label,
+        rp,
+        position_label,
+        last_seen_utc,
+    });
 }
 
 fn clean_cell_text(el: ElementRef<'_>) -> String {
@@ -1118,26 +1166,29 @@ fn clean_cell_text(el: ElementRef<'_>) -> String {
     out
 }
 
-fn bounded_cell_text(el: ElementRef<'_>, max_bytes: usize) -> Option<String> {
-    let mut total = 0usize;
+fn fill_bounded_cell_text(el: ElementRef<'_>, max_bytes: usize, out: &mut String) -> bool {
+    out.clear();
+    let mut raw_bytes = 0usize;
+    let raw_limit = max_bytes.saturating_mul(2);
     for chunk in el.text() {
-        total = total.saturating_add(chunk.len());
-        if total > max_bytes.saturating_mul(2) {
-            return None;
+        raw_bytes = raw_bytes.saturating_add(chunk.len());
+        if raw_bytes > raw_limit {
+            out.clear();
+            return false;
+        }
+        for word in chunk.split_whitespace() {
+            let extra = usize::from(!out.is_empty()) + word.len();
+            if out.len() + extra > max_bytes {
+                out.clear();
+                return false;
+            }
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
         }
     }
-    let mut out = String::with_capacity(total.min(max_bytes));
-    for word in el.text().flat_map(str::split_whitespace) {
-        let extra = usize::from(!out.is_empty()) + word.len();
-        if out.len() + extra > max_bytes {
-            return None;
-        }
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    Some(out)
+    !out.is_empty()
 }
 
 fn extract_legend_cell_name(td: ElementRef<'_>, lg_name_sel: &Selector) -> Option<String> {
@@ -1151,20 +1202,14 @@ fn extract_legend_cell_name(td: ElementRef<'_>, lg_name_sel: &Selector) -> Optio
     if raw.is_empty() {
         return None;
     }
-    let chars: Vec<char> = raw.chars().collect();
-    if chars.len() >= 3
-        && chars[0].is_ascii_uppercase()
-        && chars[1] == ' '
-        && chars[2].is_ascii_uppercase()
-    {
-        return Some(raw[2..].trim().to_string());
-    }
-    if chars.len() >= 3
-        && chars[0].is_ascii_uppercase()
-        && chars[1] == chars[0]
-        && chars[2].is_ascii_lowercase()
-    {
-        return Some(raw[1..].to_string());
+    let mut chars = raw.chars();
+    if let (Some(c0), Some(c1), Some(c2)) = (chars.next(), chars.next(), chars.next()) {
+        if c0.is_ascii_uppercase() && c1 == ' ' && c2.is_ascii_uppercase() {
+            return Some(raw[2..].trim().to_string());
+        }
+        if c0.is_ascii_uppercase() && c1 == c0 && c2.is_ascii_lowercase() {
+            return Some(raw[1..].to_string());
+        }
     }
     Some(raw)
 }
@@ -1185,105 +1230,118 @@ fn json_u32(obj: &Value, key: &str) -> Option<u32> {
     })
 }
 
+fn find_ascii_icase(haystack: &str, needle_lower: &str) -> Option<usize> {
+    let needle = needle_lower.as_bytes();
+    let Some(&first) = needle.first() else {
+        return Some(0);
+    };
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .position(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(needle))
+}
+
 fn translate_tier(raw: &str) -> String {
-    let low = raw.trim().to_ascii_lowercase();
-    if low.contains("predator") {
+    let t = raw.trim();
+    if find_ascii_icase(t, "predator").is_some() {
         "Apex 猎杀者".into()
-    } else if low.contains("master") {
+    } else if find_ascii_icase(t, "master").is_some() {
         "大师".into()
-    } else if low.contains("diamond") {
+    } else if find_ascii_icase(t, "diamond").is_some() {
         "钻石".into()
-    } else if low.contains("platinum") {
+    } else if find_ascii_icase(t, "platinum").is_some() {
         "白金".into()
-    } else if low.contains("gold") {
+    } else if find_ascii_icase(t, "gold").is_some() {
         "黄金".into()
-    } else if low.contains("silver") {
+    } else if find_ascii_icase(t, "silver").is_some() {
         "白银".into()
-    } else if low.contains("bronze") {
+    } else if find_ascii_icase(t, "bronze").is_some() {
         "青铜".into()
-    } else if low.contains("rookie") {
+    } else if find_ascii_icase(t, "rookie").is_some() {
         "菜鸟".into()
     } else {
-        raw.trim().to_string()
+        t.to_string()
     }
 }
 
-fn replace_ascii_case_insensitive(text: &str, needle_lower: &str, replacement: &str) -> String {
-    let lower = text.to_ascii_lowercase();
-    if let Some(idx) = lower.find(needle_lower) {
-        let end = idx + needle_lower.len();
-        if text.is_char_boundary(idx) && text.is_char_boundary(end) {
-            let mut out =
-                String::with_capacity(text.len() - needle_lower.len() + replacement.len());
-            out.push_str(&text[..idx]);
-            out.push_str(replacement);
-            out.push_str(&text[end..]);
-            return out;
-        }
+fn replace_ascii_at(text: &str, idx: usize, needle_len: usize, replacement: &str) -> String {
+    let end = idx + needle_len;
+    if text.is_char_boundary(idx) && text.is_char_boundary(end) {
+        let mut out = String::with_capacity(text.len() - needle_len + replacement.len());
+        out.push_str(&text[..idx]);
+        out.push_str(replacement);
+        out.push_str(&text[end..]);
+        return out;
     }
     text.to_string()
 }
 
 fn translate_presence_zh(raw: &str) -> String {
     let t = raw.trim();
-    let low = t.to_ascii_lowercase();
-    if low.is_empty() || low.contains("no recent") || low.contains("offline") {
+    if t.is_empty()
+        || find_ascii_icase(t, "no recent").is_some()
+        || find_ascii_icase(t, "offline").is_some()
+    {
         "离线 / 无近期活动".into()
-    } else if low.contains("in ranked match") {
-        replace_ascii_case_insensitive(t, "in ranked match", "排位游戏中")
-    } else if low.contains("in match") {
-        replace_ascii_case_insensitive(t, "in match", "游戏中")
-    } else if low.contains("in lobby") {
-        replace_ascii_case_insensitive(t, "in lobby", "大厅中")
+    } else if let Some(idx) = find_ascii_icase(t, "in ranked match") {
+        replace_ascii_at(t, idx, "in ranked match".len(), "排位游戏中")
+    } else if let Some(idx) = find_ascii_icase(t, "in match") {
+        replace_ascii_at(t, idx, "in match".len(), "游戏中")
+    } else if let Some(idx) = find_ascii_icase(t, "in lobby") {
+        replace_ascii_at(t, idx, "in lobby".len(), "大厅中")
     } else {
         t.to_string()
     }
 }
 
 fn parse_u32_clean(raw: &str) -> Option<u32> {
-    let digits: String = raw.chars().filter(char::is_ascii_digit).collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u32>().ok()
+    let mut acc: u32 = 0;
+    let mut has_digit = false;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+            acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        }
     }
+    has_digit.then_some(acc)
 }
 
 fn parse_signed_i32_inside(raw: &str) -> Option<i32> {
     let mut sign: i32 = 1;
-    let mut digits = String::new();
+    let mut acc: i32 = 0;
+    let mut has_digit = false;
     let mut has_sign = false;
     for c in raw.chars() {
-        if digits.is_empty() {
+        if !has_digit {
             if c == '+' {
                 sign = 1;
                 has_sign = true;
             } else if c == '-' || c == '−' {
                 sign = -1;
                 has_sign = true;
-            } else if c.is_ascii_digit() {
-                digits.push(c);
+            } else if let Some(d) = c.to_digit(10) {
+                has_digit = true;
+                acc = d as i32;
             } else if has_sign {
                 // Preceding sign not followed by digits (e.g., "Pre-season +50")
                 sign = 1;
                 has_sign = false;
             }
-        } else if c.is_ascii_digit() {
-            digits.push(c);
+        } else if let Some(d) = c.to_digit(10) {
+            acc = acc.checked_mul(10)?.checked_add(d as i32)?;
         } else if c == ',' {
             continue;
         } else {
             break;
         }
     }
-    if digits.is_empty() {
+    if !has_digit {
         return None;
     }
-    let v = digits.parse::<i32>().ok()?;
     if sign < 0 {
-        v.checked_neg()
+        acc.checked_neg()
     } else {
-        Some(v)
+        Some(acc)
     }
 }
 
@@ -1599,5 +1657,35 @@ mod tests {
 
         let sw_err = apexranked_platform_param(Platform::Switch).unwrap_err();
         assert_eq!(sw_err.code, ErrorCode::InvalidInput);
+    }
+
+    #[test]
+    fn live_lobbies_treats_squad_group_zero_as_none() {
+        let body = r#"{
+            "generated_at": "2026-12-31T09:15:00Z",
+            "active_lobbies": 1,
+            "preds_in_match": 2,
+            "lobbies": [{
+                "key": "lobby-zero-01",
+                "game_mode": "Ranked Leagues",
+                "map_name": "Olympus",
+                "match_sec": 120,
+                "pred_density": 2,
+                "difficulty_score": 100,
+                "difficulty_heat": 2,
+                "members": [
+                    { "name": "SoloA", "ladder_pos": 50, "rp": 30000, "squad_group": 0 },
+                    { "name": "SoloB", "ladder_pos": 51, "rp": 29900, "squad_group": 0 }
+                ]
+            }]
+        }"#;
+        let snap = parse_live_lobbies_json(body, Platform::Pc).unwrap();
+        assert_eq!(snap.lobbies[0].members[0].squad_group, None);
+        assert_eq!(snap.lobbies[0].members[1].squad_group, None);
+
+        let found = find_live_squad_for_player(&snap, &["soloa"]).unwrap();
+        assert!(found.squadmates.is_empty());
+        assert_eq!(found.other_lobby_preds.len(), 1);
+        assert_eq!(found.other_lobby_preds[0].name, "SoloB");
     }
 }

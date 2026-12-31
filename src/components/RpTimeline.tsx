@@ -1,6 +1,8 @@
-import { useId, useMemo, useState } from 'react';
+import { memo, useEffect, useId, useMemo, useState } from 'react';
 import { formatLegendName, formatSignedRp, formatThousands } from '../api/legends';
 import type { RankedCard } from '../api/types';
+
+const UNSAFE_SVG_ID_RE = /[^a-zA-Z0-9_-]/g;
 
 export interface RpTimelineProps {
   cards: RankedCard[];
@@ -78,9 +80,18 @@ function buildMonotonePath(pts: PlotPoint[]): string {
   return d;
 }
 
-export function RpTimeline({ cards, currentRp, gapWarning }: RpTimelineProps) {
-  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+export const RpTimeline = memo(function RpTimeline({
+  cards,
+  currentRp,
+  gapWarning,
+}: RpTimelineProps) {
+  const rawId = useId();
+  const uid = useMemo(() => rawId.replace(UNSAFE_SVG_ID_RE, ''), [rawId]);
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
+
+  useEffect(() => {
+    setHoveredIdx(null);
+  }, [cards]);
 
   const chart = useMemo(() => {
     // Chart renders oldest -> newest using only valid rp_after values (no interpolation)
@@ -486,4 +497,4 @@ export function RpTimeline({ cards, currentRp, gapWarning }: RpTimelineProps) {
       </svg>
     </div>
   );
-}
+});

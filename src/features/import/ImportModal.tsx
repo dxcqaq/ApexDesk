@@ -8,6 +8,7 @@ import {
   formatThousands,
 } from '../../api/legends';
 import type { AppError, ImportPreviewResult, Snapshot } from '../../api/types';
+import { useModalDialog } from '../../hooks/useModalDialog';
 
 interface ImportModalProps {
   open: boolean;
@@ -21,6 +22,9 @@ interface ImportModalProps {
 }
 
 const MAX_IMPORT_CHARS = 120_000;
+const PROFILE_KEY_RE = /^\d{1,32}$/;
+const COMMA_RE = /,/g;
+const DIGITS_ONLY_RE = /^\d+$/;
 
 export function ImportModal({
   open,
@@ -45,7 +49,10 @@ export function ImportModal({
 
   const previewSeqRef = useRef(0);
   const isOpenRef = useRef(open);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
   isOpenRef.current = open;
+
+  useModalDialog(open, onClose, dialogRef);
 
   useEffect(() => {
     isOpenRef.current = open;
@@ -71,30 +78,21 @@ export function ImportModal({
     };
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-
   if (!open) return null;
 
   const parseValidatedProfileKey = (): { value: string | null; error: string | null } => {
     const trimmed = profileKey.trim();
     if (!trimmed) return { value: null, error: null };
-    if (!/^\d{1,32}$/.test(trimmed)) {
+    if (!PROFILE_KEY_RE.test(trimmed)) {
       return { value: null, error: 'ALS 数字档案号仅支持 1–32 位纯数字。' };
     }
     return { value: trimmed, error: null };
   };
 
   const parseValidatedRp = (): { value: number | null; error: string | null } => {
-    const cleaned = currentRpText.trim().replace(/,/g, '');
+    const cleaned = currentRpText.trim().replace(COMMA_RE, '');
     if (!cleaned) return { value: null, error: null };
-    if (!/^\d+$/.test(cleaned)) {
+    if (!DIGITS_ONLY_RE.test(cleaned)) {
       return { value: null, error: '当前 RP 仅支持非负整数（如 12264 或 12,264）。' };
     }
     const n = Number(cleaned);
@@ -192,13 +190,15 @@ export function ImportModal({
   }
 
   return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-label="手动粘贴导入排位记录"
-    >
-      <div className="modal">
+    <div className="modal-backdrop">
+      <div
+        className="modal"
+        ref={dialogRef}
+        tabIndex={-1}
+        role="dialog"
+        aria-modal="true"
+        aria-label="手动粘贴导入排位记录"
+      >
         <div className="card-header" style={{ marginBottom: 0 }}>
           <div>
             <h3 style={{ margin: 0, fontSize: 16 }}>粘贴可见战绩并本地导入</h3>

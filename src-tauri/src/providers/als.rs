@@ -11,7 +11,7 @@ use crate::domain::{
 };
 use crate::error::{AppError, ErrorCode};
 use crate::metrics::{compute_window_metrics, DEFAULT_RECENT_WINDOW};
-use crate::providers::{is_verification_interstitial_lower, HttpResponse, HttpTransport};
+use crate::providers::{HttpResponse, HttpTransport};
 
 struct AlsSelectors {
     profile_script: Selector,
@@ -138,26 +138,50 @@ pub fn parse_als_http_response(
     parse_als_html(&resp.body, req, source_url, fetched_at_utc)
 }
 
+pub(crate) fn contains_ascii_icase(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w[0].eq_ignore_ascii_case(&first) && w.eq_ignore_ascii_case(needle))
+}
+
+fn is_verification_interstitial_icase(html: &str) -> bool {
+    contains_ascii_icase(html, "<title>just a moment")
+        || contains_ascii_icase(html, "attention required! | cloudflare")
+        || contains_ascii_icase(html, "verify you are human")
+        || contains_ascii_icase(html, "checking your browser before accessing")
+        || contains_ascii_icase(html, "id=\"challenge-form\"")
+        || contains_ascii_icase(html, "cf-turnstile")
+        || contains_ascii_icase(html, "cf-browser-verification")
+}
+
 pub fn parse_als_html(
     html: &str,
     req: &LookupRequest,
     source_url: &str,
     fetched_at_utc: &str,
 ) -> Result<Snapshot, AppError> {
-    let lower = html.to_ascii_lowercase();
-    if is_verification_interstitial_lower(&lower) {
+    if is_verification_interstitial_icase(html) {
         return Err(AppError::new(
             ErrorCode::VerificationRequired,
             "Apex Legends Status 返回人机验证页面，程序不会绕过验证；请打开原站查看或使用手动粘贴导入。",
         ));
     }
 
-    if lower.contains("player not found") || lower.contains("could not find this player") {
+    if contains_ascii_icase(html, "player not found")
+        || contains_ascii_icase(html, "could not find this player")
+    {
         return Err(AppError::not_found(
             "来源明确提示未找到该玩家，请核对 EA ID、数字编号或平台。",
         ));
     }
-    if lower.contains("sign in to view") || lower.contains("please log in to continue") {
+    if contains_ascii_icase(html, "sign in to view")
+        || contains_ascii_icase(html, "please log in to continue")
+    {
         return Err(AppError::new(
             ErrorCode::VerificationRequired,
             "来源要求登录后查看，本应用不代登账号；请打开原站查看。",
@@ -401,17 +425,17 @@ fn extract_rp_from_meta(doc: &Html) -> Option<u32> {
 }
 
 fn parse_leading_number(raw: &str) -> Option<u32> {
-    let digits: String = raw
-        .chars()
-        .skip_while(|c| !c.is_ascii_digit())
-        .take_while(|c| c.is_ascii_digit() || *c == ',')
-        .filter(char::is_ascii_digit)
-        .collect();
-    if digits.is_empty() {
-        None
-    } else {
-        digits.parse::<u32>().ok()
+    let mut acc: u32 = 0;
+    let mut has_digit = false;
+    for b in raw.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+            acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+        } else if has_digit && b != b',' {
+            break;
+        }
     }
+    has_digit.then_some(acc)
 }
 
 /// Parses ALS match history strictly inside `#match-history` / `#MMv2Data`.
@@ -425,23 +449,19 @@ pub fn parse_als_match_history(doc: &Html) -> History {
         };
     };
 
-    let games: Vec<ElementRef<'_>> = container.select(&sel.mh_game).collect();
+    let mut games = container.select(&sel.mh_game).peekable();
 
-    if games.is_empty() {
+    if games.peek().is_none() {
         if container.select(&sel.loading_indicator).next().is_some() {
             return History::Unavailable {
                 reason_code: HistoryUnavailableReason::LazyLoaded,
                 message: "已读取档案，来源暂未在初始页面提供逐局数据（需浏览器脚本加载）。".into(),
             };
         }
-        let text_lower = container
-            .text()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .to_ascii_lowercase();
-        if text_lower.contains("no match")
-            || text_lower.contains("no games recorded")
-            || text_lower.contains("no ranked games")
+        let text = container.text().collect::<Vec<_>>().join(" ");
+        if contains_ascii_icase(&text, "no match")
+            || contains_ascii_icase(&text, "no games recorded")
+            || contains_ascii_icase(&text, "no ranked games")
         {
             return History::EmptySplit {
                 reason: "来源提示当前赛段暂无已记录排位对局。".into(),
@@ -475,12 +495,7 @@ pub fn parse_als_match_history(doc: &Html) -> History {
 
 fn parse_single_als_game_card(el: ElementRef<'_>, display_order: u32) -> Option<RankedCard> {
     // Collect normalized non-empty lines strictly within this single game card.
-    let lines: Vec<String> = el
-        .text()
-        .map(|t| t.trim())
-        .filter(|t| !t.is_empty())
-        .map(ToString::to_string)
-        .collect();
+    let lines: Vec<&str> = el.text().map(str::trim).filter(|t| !t.is_empty()).collect();
 
     let mut rp_delta: Option<i32> = None;
     let mut rp_after: Option<u32> = None;
@@ -501,7 +516,7 @@ fn parse_single_als_game_card(el: ElementRef<'_>, display_order: u32) -> Option<
 
     let mut i = 0;
     while i < lines.len() {
-        let line = &lines[i];
+        let line = lines[i];
         if let Some(delta) = parse_br_rp_delta(line) {
             rp_delta = Some(delta);
         } else if let Some(after) = parse_rp_after_line(line) {
@@ -509,19 +524,19 @@ fn parse_single_als_game_card(el: ElementRef<'_>, display_order: u32) -> Option<
         } else if let Some(dur) = parse_duration_line(line) {
             duration_s = Some(dur);
         } else if is_standalone_damage_label(line) {
-            if let Some(next) = lines.get(i + 1).and_then(|s| parse_exact_u32(s)) {
+            if let Some(next) = lines.get(i + 1).copied().and_then(parse_exact_u32) {
                 damage = Some(next);
                 i += 1;
             }
         } else if is_standalone_kills_label(line) {
-            if let Some(next) = lines.get(i + 1).and_then(|s| parse_exact_u32(s)) {
+            if let Some(next) = lines.get(i + 1).copied().and_then(parse_exact_u32) {
                 kills = Some(next);
                 i += 1;
             }
         } else if is_weapon_damage_label(line) {
-            if let Some(next) = lines.get(i + 1).and_then(|s| parse_exact_u32(s)) {
+            if let Some(next) = lines.get(i + 1).copied().and_then(parse_exact_u32) {
                 weapon_damage_notes.push(WeaponDamageNote {
-                    label: line.clone(),
+                    label: line.to_string(),
                     value: next,
                 });
                 i += 1;
@@ -574,10 +589,10 @@ fn parse_als_squad_status(doc: &Html) -> SquadStatus {
     if el.select(&sel.loading_indicator).next().is_some() {
         return SquadStatus::Unavailable;
     }
-    let txt = el.text().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
-    if txt.contains("hidden") || txt.contains("private") {
+    let txt = el.text().collect::<Vec<_>>().join(" ");
+    if contains_ascii_icase(&txt, "hidden") || contains_ascii_icase(&txt, "private") {
         SquadStatus::Hidden
-    } else if txt.contains("no record") || txt.contains("no games") {
+    } else if contains_ascii_icase(&txt, "no record") || contains_ascii_icase(&txt, "no games") {
         SquadStatus::NoRecords
     } else {
         SquadStatus::Unavailable
@@ -585,44 +600,47 @@ fn parse_als_squad_status(doc: &Html) -> SquadStatus {
 }
 
 pub fn parse_br_rp_delta(line: &str) -> Option<i32> {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    if let Some(rest) = compact
-        .strip_prefix("BR▲")
-        .or_else(|| compact.strip_prefix("BR+"))
-    {
-        let digits: String = rest.replace(',', "");
-        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        return digits.parse::<i32>().ok();
+    let mut chars = line.chars().filter(|c| !c.is_whitespace());
+    if chars.next() != Some('B') || chars.next() != Some('R') {
+        return None;
     }
-    if let Some(rest) = compact
-        .strip_prefix("BR▼")
-        .or_else(|| compact.strip_prefix("BR-"))
-        .or_else(|| compact.strip_prefix("BR−"))
-    {
-        let digits: String = rest.replace(',', "");
-        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-            return None;
+    let negative = match chars.next()? {
+        '▲' | '+' => false,
+        '▼' | '-' | '−' => true,
+        _ => return None,
+    };
+
+    let mut acc: i32 = 0;
+    let mut has_digit = false;
+    for c in chars {
+        if c == ',' {
+            continue;
         }
-        let v = digits.parse::<i32>().ok()?;
-        return v.checked_neg();
+        let d = c.to_digit(10)?;
+        has_digit = true;
+        acc = acc.checked_mul(10)?.checked_add(d as i32)?;
     }
-    None
+    if !has_digit {
+        return None;
+    }
+    if negative {
+        acc.checked_neg()
+    } else {
+        Some(acc)
+    }
 }
 
 pub fn parse_rp_after_line(line: &str) -> Option<u32> {
     let trimmed = line.trim();
-    let upper = trimmed.to_ascii_uppercase();
-    if !upper.ends_with("RP") {
+    if trimmed.len() < 2 {
         return None;
     }
-    let num_part = trimmed[..trimmed.len() - 2].trim();
-    if num_part.is_empty()
-        || num_part.starts_with('+')
-        || num_part.starts_with('-')
-        || num_part.starts_with('−')
-    {
+    let split_at = trimmed.len() - 2;
+    if !trimmed.is_char_boundary(split_at) || !trimmed[split_at..].eq_ignore_ascii_case("RP") {
+        return None;
+    }
+    let num_part = trimmed[..split_at].trim();
+    if num_part.is_empty() || num_part.starts_with(['+', '-', '−']) {
         return None;
     }
     parse_exact_u32(num_part)
@@ -643,21 +661,17 @@ pub fn parse_duration_line(line: &str) -> Option<u32> {
     let mut total: u64 = 0;
     let mut matched = false;
     for token in rest.split_whitespace() {
-        let low = token.to_ascii_lowercase();
-        if let Some(h) = low.strip_suffix('h') {
-            let v: u64 = h.parse().ok()?;
-            total = total.checked_add(v.checked_mul(3600)?)?;
-            matched = true;
-        } else if let Some(m) = low.strip_suffix('m') {
-            let v: u64 = m.parse().ok()?;
-            total = total.checked_add(v.checked_mul(60)?)?;
-            matched = true;
-        } else {
-            let s = low.strip_suffix('s')?;
-            let v: u64 = s.parse().ok()?;
-            total = total.checked_add(v)?;
-            matched = true;
-        }
+        let (&unit, num_bytes) = token.as_bytes().split_last()?;
+        let mult: u64 = match unit.to_ascii_lowercase() {
+            b'h' => 3600,
+            b'm' => 60,
+            b's' => 1,
+            _ => return None,
+        };
+        let num_str = std::str::from_utf8(num_bytes).ok()?;
+        let v: u64 = num_str.parse().ok()?;
+        total = total.checked_add(v.checked_mul(mult)?)?;
+        matched = true;
     }
     if matched && total <= 7200 {
         u32::try_from(total).ok()
@@ -667,11 +681,23 @@ pub fn parse_duration_line(line: &str) -> Option<u32> {
 }
 
 pub fn parse_exact_u32(raw: &str) -> Option<u32> {
-    let cleaned = raw.trim().replace(',', "");
-    if cleaned.is_empty() || !cleaned.chars().all(|c| c.is_ascii_digit()) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    cleaned.parse::<u32>().ok()
+    let mut acc: u32 = 0;
+    let mut has_digit = false;
+    for b in trimmed.bytes() {
+        if b == b',' {
+            continue;
+        }
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        has_digit = true;
+        acc = acc.checked_mul(10)?.checked_add(u32::from(b - b'0'))?;
+    }
+    has_digit.then_some(acc)
 }
 
 pub fn is_standalone_damage_label(line: &str) -> bool {
@@ -686,20 +712,27 @@ pub fn is_standalone_kills_label(line: &str) -> bool {
 
 /// Identifies weapon-specific or cumulative damage labels that MUST NOT populate per-match `damage`.
 pub fn is_weapon_damage_label(line: &str) -> bool {
-    let low = line.trim().to_ascii_lowercase();
-    if low == "damage" || low == "br damage" || low.contains("career") || low.contains("season") {
+    let t = line.trim();
+    if t.eq_ignore_ascii_case("damage")
+        || t.eq_ignore_ascii_case("br damage")
+        || contains_ascii_icase(t, "career")
+        || contains_ascii_icase(t, "season")
+    {
         return false;
     }
-    low.ends_with(" damage")
+    let suffix = " damage";
+    t.len() >= suffix.len()
+        && t.is_char_boundary(t.len() - suffix.len())
+        && t[t.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }
 
 pub fn is_cumulative_rejected_label(line: &str) -> bool {
-    let low = line.trim().to_ascii_lowercase();
-    low == "br damage"
-        || low.contains("career kills")
-        || low.contains("career damage")
-        || low.contains("season ")
-        || low.contains("total damage")
+    let t = line.trim();
+    t.eq_ignore_ascii_case("br damage")
+        || contains_ascii_icase(t, "career kills")
+        || contains_ascii_icase(t, "career damage")
+        || contains_ascii_icase(t, "season ")
+        || contains_ascii_icase(t, "total damage")
 }
 
 #[cfg(test)]
@@ -766,5 +799,25 @@ mod tests {
         assert_eq!(snap.account_level, Some(220));
         assert_eq!(snap.prestige_level, Some(1));
         assert_eq!(snap.rank.as_deref(), Some("钻石 II"));
+    }
+
+    #[test]
+    fn zero_alloc_helpers_handle_unicode_and_edge_cases() {
+        assert!(contains_ascii_icase(
+            "<div>Player Not Found</div>",
+            "player not found"
+        ));
+        assert!(!contains_ascii_icase("中文玩家", "player not found"));
+        assert_eq!(parse_rp_after_line("12,264 rp"), Some(12264));
+        assert_eq!(parse_rp_after_line("+50 RP"), None);
+        assert_eq!(parse_rp_after_line("中文"), None);
+        assert_eq!(parse_exact_u32("1,481"), Some(1481));
+        assert_eq!(parse_exact_u32(",,,"), None);
+        assert!(is_weapon_damage_label("Volt SMG Damage"));
+        assert!(!is_weapon_damage_label("BR Damage"));
+        assert!(!is_weapon_damage_label("伤害damage"));
+        assert!(is_cumulative_rejected_label("Career Kills"));
+        assert!(is_cumulative_rejected_label("Season 22 Wins"));
+        assert!(!is_cumulative_rejected_label("Damage"));
     }
 }

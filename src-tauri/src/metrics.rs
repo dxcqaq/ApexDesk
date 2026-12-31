@@ -6,9 +6,20 @@ use crate::error::AppError;
 
 pub const DEFAULT_RECENT_WINDOW: usize = 5;
 
+const MAX_SHARE_NAME_CHARS: usize = 128;
+const MAX_SHARE_RANK_CHARS: usize = 64;
+
+fn round_half_up_div(total: u64, denom: u64) -> u64 {
+    debug_assert!(denom > 0);
+    let q = total / denom;
+    let r = total % denom;
+    let round_up = u64::from(r >= denom - r);
+    q.saturating_add(round_up)
+}
+
 /// Computes exact aggregate over non-null observations.
 /// Explicit `0` values are included in the denominator; empty denominators return None.
-/// Average uses non-negative round-half-up integer arithmetic.
+/// Average uses overflow-free non-negative round-half-up integer arithmetic.
 pub fn compute_aggregate<F>(cards: &[RankedCard], extractor: F) -> MetricAggregate
 where
     F: Fn(&RankedCard) -> Option<u32>,
@@ -25,7 +36,7 @@ where
                 max = v64;
             }
             known_count += 1;
-            total += v64;
+            total = total.saturating_add(v64);
         }
     }
 
@@ -39,7 +50,7 @@ where
         }
     } else {
         let denom = u64::from(known_count);
-        let average = (total * 2 + denom) / (2 * denom);
+        let average = round_half_up_div(total, denom);
         MetricAggregate {
             known_count,
             sample_count,
@@ -82,41 +93,54 @@ fn detect_rp_gap(cards: &[RankedCard], current_rp: Option<u32>) -> Option<String
         return None;
     }
 
-    let mut reasons: Vec<&'static str> = Vec::new();
-    if let (Some(profile_rp), Some(latest_after)) = (current_rp, cards[0].rp_after) {
-        if profile_rp != latest_after {
-            reasons.push("当前档案 RP 与最近可见记录不一致，期间可能漏记或尚未同步");
-        }
-    }
+    let profile_mismatch = match (current_rp, cards[0].rp_after) {
+        (Some(profile_rp), Some(latest_after)) => profile_rp != latest_after,
+        _ => false,
+    };
 
+    let mut adjacent_jump = false;
     for pair in cards.windows(2) {
         if let (Some(newer_after), Some(older_after)) = (pair[0].rp_after, pair[1].rp_after) {
             let expected_prev = i64::from(newer_after) - i64::from(pair[0].rp_delta);
             if expected_prev != i64::from(older_after) {
-                reasons.push("相邻记录赛后 RP 存在跳变，期间可能漏记对局");
+                adjacent_jump = true;
                 break;
             }
         }
     }
 
-    if reasons.is_empty() {
-        None
-    } else {
-        Some(reasons.join("；"))
+    const MSG_PROFILE: &str = "当前档案 RP 与最近可见记录不一致，期间可能漏记或尚未同步";
+    const MSG_ADJACENT: &str = "相邻记录赛后 RP 存在跳变，期间可能漏记对局";
+
+    match (profile_mismatch, adjacent_jump) {
+        (false, false) => None,
+        (true, false) => Some(MSG_PROFILE.to_string()),
+        (false, true) => Some(MSG_ADJACENT.to_string()),
+        (true, true) => Some(format!("{MSG_PROFILE}；{MSG_ADJACENT}")),
     }
 }
 
-pub fn format_thousands(value: u64) -> String {
-    let s = value.to_string();
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len() + s.len() / 3);
-    for (idx, &b) in bytes.iter().enumerate() {
-        if idx > 0 && (bytes.len() - idx) % 3 == 0 {
-            out.push(',');
-        }
-        out.push(b as char);
+pub fn format_thousands(mut value: u64) -> String {
+    if value == 0 {
+        return "0".to_string();
     }
-    out
+    let mut buf = [0u8; 26];
+    let mut pos = buf.len();
+    let mut group = 0u8;
+    while value > 0 {
+        if group == 3 {
+            pos -= 1;
+            buf[pos] = b',';
+            group = 0;
+        }
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        group += 1;
+    }
+    std::str::from_utf8(&buf[pos..])
+        .expect("ASCII digits and commas are valid UTF-8")
+        .to_owned()
 }
 
 pub fn format_signed_rp(delta: i64) -> String {
@@ -127,6 +151,22 @@ pub fn format_signed_rp(delta: i64) -> String {
     } else {
         "0".to_string()
     }
+}
+
+fn sanitize_report_field(raw: &str, max_chars: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_chars * 4));
+    let mut count = 0usize;
+    for ch in raw.trim().chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if count >= max_chars {
+            break;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out.trim().to_string()
 }
 
 /// Generates both plain-text share copy and structured fields for local 1200x675 PNG rendering.
@@ -147,12 +187,19 @@ pub fn build_share_report(req: &ShareReportRequest) -> Result<ShareReport, AppEr
     let player_label = if req.anonymous {
         "匿名玩家".to_string()
     } else {
-        snapshot.player.display_name.clone()
+        let cleaned = sanitize_report_field(&snapshot.player.display_name, MAX_SHARE_NAME_CHARS);
+        if cleaned.is_empty() {
+            "未知玩家".to_string()
+        } else {
+            cleaned
+        }
     };
 
     let rank_label = snapshot
         .rank
-        .clone()
+        .as_deref()
+        .map(|r| sanitize_report_field(r, MAX_SHARE_RANK_CHARS))
+        .filter(|r| !r.is_empty())
         .unwrap_or_else(|| "段位未记录".to_string());
 
     let window_label = match req.window_mode {
@@ -353,5 +400,142 @@ mod tests {
         assert!(!report.text.contains("Drpepper-oishii"));
         assert!(!report.text.contains("1007501678102"));
         assert!(!report.text.contains("https://"));
+    }
+
+    #[test]
+    fn large_damage_values_do_not_overflow_u64() {
+        assert_eq!(round_half_up_div(u64::MAX, 1), u64::MAX);
+        assert_eq!(round_half_up_div(u64::MAX, 2), (u64::MAX / 2) + 1);
+        assert_eq!(round_half_up_div(u64::MAX - 1, 2), u64::MAX / 2);
+        assert_eq!(round_half_up_div(u64::MAX, 3), u64::MAX / 3);
+        assert_eq!(round_half_up_div(u64::MAX - 1, 3), u64::MAX / 3);
+        assert_eq!(round_half_up_div(u64::MAX, u64::MAX), 1);
+        assert_eq!(round_half_up_div(u64::MAX - 1, u64::MAX), 1);
+
+        let extreme_cards = vec![
+            make_card(1, 0, None, Some(u32::MAX), Some(u32::MAX)),
+            make_card(2, 0, None, Some(u32::MAX), Some(u32::MAX)),
+            make_card(3, 0, None, Some(u32::MAX - 1), Some(0)),
+        ];
+        let agg = compute_aggregate(&extreme_cards, |c| c.damage);
+        assert_eq!(agg.known_count, 3);
+        assert_eq!(agg.total, Some(u64::from(u32::MAX) * 3 - 1));
+        assert_eq!(agg.average, Some(u64::from(u32::MAX)));
+        assert_eq!(agg.max, Some(u64::from(u32::MAX)));
+    }
+
+    #[test]
+    fn detect_rp_gap_reports_profile_and_adjacent_mismatches() {
+        let clean = vec![
+            make_card(1, 50, Some(1050), None, None),
+            make_card(2, 10, Some(1000), None, None),
+        ];
+        assert_eq!(detect_rp_gap(&clean, Some(1050)), None);
+
+        let profile_only = detect_rp_gap(&clean, Some(1100)).unwrap();
+        assert!(profile_only.contains("当前档案 RP"));
+        assert!(!profile_only.contains("；"));
+
+        let jump = vec![
+            make_card(1, 50, Some(1050), None, None),
+            make_card(2, 10, Some(900), None, None),
+        ];
+        let adj_only = detect_rp_gap(&jump, Some(1050)).unwrap();
+        assert!(adj_only.contains("相邻记录赛后 RP"));
+        assert!(!adj_only.contains("；"));
+
+        let both = detect_rp_gap(&jump, Some(1200)).unwrap();
+        assert!(both.contains("当前档案 RP"));
+        assert!(both.contains("；"));
+        assert!(both.contains("相邻记录赛后 RP"));
+    }
+
+    #[test]
+    fn format_thousands_handles_boundaries_and_u64_max() {
+        assert_eq!(format_thousands(0), "0");
+        assert_eq!(format_thousands(7), "7");
+        assert_eq!(format_thousands(999), "999");
+        assert_eq!(format_thousands(1_000), "1,000");
+        assert_eq!(format_thousands(12_345), "12,345");
+        assert_eq!(format_thousands(1_234_567), "1,234,567");
+        assert_eq!(format_thousands(u64::MAX), "18,446,744,073,709,551,615");
+    }
+
+    #[test]
+    fn build_share_report_sanitizes_control_chars_and_bounds_lengths() {
+        let cards = vec![make_card(1, 50, Some(1000), Some(1200), Some(4))];
+        let metrics = compute_window_metrics(&cards, Some(1000), Some(5));
+        let metrics_all = compute_window_metrics(&cards, Some(1000), None);
+        let mut long_name = "Ace\r\n\x00".to_string();
+        long_name.push_str(&"龙".repeat(200));
+        let mut long_rank = "猎杀者\t\x1b".to_string();
+        long_rank.push_str(&"I".repeat(100));
+
+        let snap = Snapshot {
+            schema_version: SCHEMA_VERSION,
+            request_id: "req-sanitize".into(),
+            namespace: DataNamespace::Sample,
+            player: PlayerRef {
+                source: SourceId::SampleFixture,
+                platform: Platform::Pc,
+                profile_key: "key".into(),
+                display_name: long_name,
+                verified_uid: None,
+            },
+            season: None,
+            split: None,
+            rank: Some(long_rank),
+            current_rp: Some(1000),
+            current_legend: None,
+            avatar_url: None,
+            club_tag: None,
+            rank_img_url: None,
+            rank_top_percent: None,
+            rank_global_pos: None,
+            rank_global_percent: None,
+            ladder_pos: None,
+            legend_banner_url: None,
+            legend_icon_url: None,
+            account_level: None,
+            prestige_level: None,
+            level_progress_pct: None,
+            realtime: None,
+            ban_status: None,
+            cosmetics: None,
+            account_badges: vec![],
+            legend_badges: vec![],
+            equipped_trackers: vec![],
+            all_legends: vec![],
+            career_totals: None,
+            ranked_overview: None,
+            grind_sessions: vec![],
+            ranked_legends: vec![],
+            party_breakdown: vec![],
+            split_finishes: vec![],
+            live_squad: None,
+            observed_teammates: vec![],
+            apex_ranked_slug: None,
+            history: History::Recorded {
+                cards,
+                page_totals: None,
+            },
+            squad_status: SquadStatus::Hidden,
+            metrics,
+            metrics_all,
+            evidence: vec![],
+            warnings: vec![],
+        };
+
+        let report = build_share_report(&ShareReportRequest {
+            snapshot: snap,
+            anonymous: false,
+            window_mode: ShareWindowMode::Recent5,
+        })
+        .unwrap();
+
+        assert_eq!(report.player_label.chars().count(), MAX_SHARE_NAME_CHARS);
+        assert!(!report.player_label.chars().any(char::is_control));
+        assert_eq!(report.rank_label.chars().count(), MAX_SHARE_RANK_CHARS);
+        assert!(!report.rank_label.chars().any(char::is_control));
     }
 }

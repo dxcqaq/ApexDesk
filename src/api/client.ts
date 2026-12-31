@@ -1,5 +1,4 @@
 import { invoke } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
 
 import type {
   ApiKeyStatus,
@@ -76,23 +75,46 @@ export interface ApexDeskApi {
   copyToClipboard(text: string): Promise<void>;
 }
 
+const MISSING_RUNTIME_MSG =
+  '当前未连接到桌面端 Rust 运行时，请在 ApexDesk 桌面窗口中运行。';
+
+function isMissingTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
+}
+
 export function normalizeAppError(err: unknown): AppError {
   if (err && typeof err === 'object' && 'code' in err && 'message' in err) {
     const e = err as Partial<AppError>;
     return {
       code: e.code ?? 'offline',
-      message: typeof e.message === 'string' ? e.message : '操作失败，请重试。',
+      message: typeof e.message === 'string' && e.message.trim() ? e.message : '操作失败，请重试。',
       retry_after_s: typeof e.retry_after_s === 'number' ? e.retry_after_s : null,
       candidates: Array.isArray(e.candidates) ? e.candidates : [],
       cached_fallback: e.cached_fallback ?? null,
     };
   }
+  if (typeof err === 'string' && err.trim()) {
+    return {
+      code: 'offline',
+      message: err.trim(),
+      retry_after_s: null,
+      candidates: [],
+      cached_fallback: null,
+    };
+  }
+  if (err instanceof Error && err.message.trim()) {
+    const missingRuntime = isMissingTauriRuntime() && err.message.includes('invoke');
+    return {
+      code: 'offline',
+      message: missingRuntime ? MISSING_RUNTIME_MSG : err.message.trim(),
+      retry_after_s: null,
+      candidates: [],
+      cached_fallback: null,
+    };
+  }
   return {
     code: 'offline',
-    message:
-      err instanceof Error && !err.message.includes('invoke')
-        ? err.message
-        : '当前未连接到桌面端 Rust 运行时，请在 ApexDesk 桌面窗口中运行。',
+    message: isMissingTauriRuntime() ? MISSING_RUNTIME_MSG : '操作失败，请重试。',
     retry_after_s: null,
     candidates: [],
     cached_fallback: null,
@@ -281,11 +303,16 @@ export const tauriApi: ApexDeskApi = {
     }
   },
   async chooseSavePngPath(defaultFilename) {
-    const selected = await save({
-      defaultPath: defaultFilename,
-      filters: [{ name: 'PNG 战报图片', extensions: ['png'] }],
-    });
-    return typeof selected === 'string' && selected.length > 0 ? selected : null;
+    try {
+      const { save } = await import('@tauri-apps/plugin-dialog');
+      const selected = await save({
+        defaultPath: defaultFilename,
+        filters: [{ name: 'PNG 战报图片', extensions: ['png'] }],
+      });
+      return typeof selected === 'string' && selected.length > 0 ? selected : null;
+    } catch (err) {
+      throw normalizeAppError(err);
+    }
   },
   async saveSharePng(request) {
     try {
@@ -302,10 +329,14 @@ export const tauriApi: ApexDeskApi = {
     }
   },
   async copyToClipboard(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      await navigator.clipboard.writeText(text);
-      return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return;
+      }
+      throw new Error('当前环境不支持剪贴板写入，请手动选中复制。');
+    } catch (err) {
+      throw normalizeAppError(err);
     }
-    throw normalizeAppError(new Error('当前环境不支持剪贴板写入，请手动选中复制。'));
   },
 };
