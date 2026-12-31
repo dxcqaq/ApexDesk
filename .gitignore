@@ -1,0 +1,37 @@
+# Desktop build output
+/target/
+/src-tauri/target/
+/src-tauri/gen/
+/node_modules/
+/dist/
+/coverage/
+/test-results/
+/playwright-report/
+*.log
+*.tmp
+*.exe
+*.msi
+*.pdb
+# Local data and credentials
+.env
+.env.*
+!.env.example
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.pem
+*.key
+*.pfx
+*.p12
+/.local/
+/private/
+/artifacts/
+/captures/
+/.cache/
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db

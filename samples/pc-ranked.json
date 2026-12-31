@@ -1,0 +1,180 @@
+{
+  "observed_date_beijing": "2026-12-31",
+  "season": 31,
+  "split": 2,
+  "platform": "PC",
+  "source": "Apex Legends Status",
+  "selection": "按档案当时段位分组。只保留卡片内有 BR▲ 或 BR▼ 分差的记录，每人最多前 5 条。row 是网页相对顺序。null 表示未取得。profile_key 是站内档案号。",
+  "profiles": [
+    {
+      "name": "Rudy Greyrat",
+      "profile_key": "1008953376108",
+      "rank": "黄金 IV",
+      "current_rp": 5649,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1008953376108#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1008953376108#S-squad",
+      "veryapex_uid_verified": "1008953376108",
+      "cards": 7,
+      "ranked_cards": 4,
+      "with_damage": 4,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Catalyst", "duration_s": 392, "rp_delta": -33, "rp_after": 5649, "damage": 193, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Catalyst", "duration_s": 452, "rp_delta": -4, "rp_after": 5682, "damage": 649, "kills": null, "teammates": null },
+        { "row": 3, "legend": "Catalyst", "duration_s": 180, "rp_delta": -38, "rp_after": 5686, "damage": 115, "kills": null, "teammates": null },
+        { "row": 4, "legend": "Catalyst", "duration_s": 271, "rp_delta": -26, "rp_after": 5724, "damage": 228, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "我想气死你呢",
+      "profile_key": "1007950211899",
+      "rank": "黄金 IV",
+      "current_rp": 5750,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1007950211899#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1007950211899#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 0,
+      "ranked_cards": 0,
+      "with_damage": 0,
+      "squad_status": "no_records",
+      "recent": []
+    },
+    {
+      "name": "miu_xvx",
+      "profile_key": "1025046095274",
+      "rank": "黄金 III",
+      "current_rp": 6655,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1025046095274#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1025046095274#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 32,
+      "ranked_cards": 6,
+      "with_damage": 0,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Valkyrie", "duration_s": 522, "rp_delta": -13, "rp_after": 6673, "damage": null, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Valkyrie", "duration_s": 1029, "rp_delta": 80, "rp_after": 6686, "damage": null, "kills": null, "teammates": null },
+        { "row": 3, "legend": "Valkyrie", "duration_s": 1229, "rp_delta": 154, "rp_after": 6606, "damage": null, "kills": null, "teammates": null },
+        { "row": 4, "legend": "Valkyrie", "duration_s": 120, "rp_delta": -38, "rp_after": 6452, "damage": null, "kills": null, "teammates": null },
+        { "row": 5, "legend": "Valkyrie", "duration_s": 328, "rp_delta": 317, "rp_after": 6490, "damage": null, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "CS",
+      "profile_key": "1004612662532",
+      "rank": "白金 IV",
+      "current_rp": 8627,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1004612662532#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1004612662532#S-squad",
+      "veryapex_uid_verified": "1004612662532",
+      "cards": 22,
+      "ranked_cards": 21,
+      "with_damage": 15,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Horizon", "duration_s": 215, "rp_delta": -48, "rp_after": 8627, "damage": 126, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Horizon", "duration_s": 860, "rp_delta": 85, "rp_after": 8675, "damage": 792, "kills": null, "teammates": null },
+        { "row": 3, "legend": "Horizon", "duration_s": 602, "rp_delta": -2, "rp_after": 8590, "damage": 657, "kills": null, "teammates": null },
+        { "row": 4, "legend": "Horizon", "duration_s": 817, "rp_delta": -14, "rp_after": 8592, "damage": 780, "kills": null, "teammates": null },
+        { "row": 5, "legend": "Horizon", "duration_s": 478, "rp_delta": -43, "rp_after": 8606, "damage": 303, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "bunball",
+      "profile_key": "1009365325056",
+      "rank": "白金 II",
+      "current_rp": 10150,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1009365325056#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1009365325056#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 8,
+      "ranked_cards": 2,
+      "with_damage": 0,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Bangalore", "duration_s": 1160, "rp_delta": 347, "rp_after": 9408, "damage": null, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Bangalore", "duration_s": null, "rp_delta": -7, "rp_after": 9061, "damage": null, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "KZ39",
+      "profile_key": "1010025796118",
+      "rank": "白金 II",
+      "current_rp": 10436,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1010025796118#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1010025796118#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 29,
+      "ranked_cards": 27,
+      "with_damage": 0,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Sparrow", "duration_s": 1250, "rp_delta": 358, "rp_after": 10436, "damage": null, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Sparrow", "duration_s": 878, "rp_delta": -7, "rp_after": 10078, "damage": null, "kills": null, "teammates": null },
+        { "row": 3, "legend": "Sparrow", "duration_s": 216, "rp_delta": -48, "rp_after": 10085, "damage": null, "kills": null, "teammates": null },
+        { "row": 4, "legend": "Sparrow", "duration_s": 1365, "rp_delta": 207, "rp_after": 10133, "damage": null, "kills": null, "teammates": null },
+        { "row": 5, "legend": "Sparrow", "duration_s": 1241, "rp_delta": 149, "rp_after": 9926, "damage": null, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "ButtSniffer",
+      "profile_key": "76561199235517291",
+      "rank": "钻石 IV",
+      "current_rp": 12226,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/76561199235517291#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/76561199235517291#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 17,
+      "ranked_cards": 11,
+      "with_damage": 0,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Conduit", "duration_s": 645, "rp_delta": -31, "rp_after": 12226, "damage": null, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Ash", "duration_s": 774, "rp_delta": -31, "rp_after": 12257, "damage": null, "kills": 1, "teammates": null },
+        { "row": 3, "legend": "Ash", "duration_s": 369, "rp_delta": -60, "rp_after": 12288, "damage": null, "kills": 0, "teammates": null },
+        { "row": 4, "legend": "Ash", "duration_s": 946, "rp_delta": 120, "rp_after": 12348, "damage": null, "kills": 4, "teammates": null },
+        { "row": 5, "legend": "Ash", "duration_s": 516, "rp_delta": -56, "rp_after": 12228, "damage": null, "kills": 1, "teammates": null }
+      ]
+    },
+    {
+      "name": "Sweat RES",
+      "profile_key": "2802286591",
+      "rank": "钻石 III",
+      "current_rp": 13272,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/2802286591#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/2802286591#S-squad",
+      "veryapex_uid_verified": null,
+      "cards": 118,
+      "ranked_cards": 105,
+      "with_damage": 3,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Conduit", "duration_s": 1065, "rp_delta": 88, "rp_after": 13050, "damage": null, "kills": null, "teammates": null },
+        { "row": 2, "legend": "Conduit", "duration_s": 1121, "rp_delta": 115, "rp_after": 12962, "damage": null, "kills": null, "teammates": null },
+        { "row": 3, "legend": "Conduit", "duration_s": 1165, "rp_delta": 82, "rp_after": 12847, "damage": null, "kills": null, "teammates": null },
+        { "row": 4, "legend": "Conduit", "duration_s": 832, "rp_delta": 41, "rp_after": 12765, "damage": null, "kills": null, "teammates": null },
+        { "row": 5, "legend": "Conduit", "duration_s": 466, "rp_delta": -59, "rp_after": 12724, "damage": null, "kills": null, "teammates": null }
+      ]
+    },
+    {
+      "name": "Drpepper-oishii",
+      "profile_key": "1007501678102",
+      "rank": "钻石 IV",
+      "current_rp": 12264,
+      "history_url": "https://apexlegendsstatus.com/profile/uid/PC/1007501678102#S-match-history",
+      "squad_url": "https://apexlegendsstatus.com/profile/uid/PC/1007501678102#S-squad",
+      "veryapex_uid_verified": "1007501678102",
+      "cards": 92,
+      "ranked_cards": 73,
+      "with_damage": 73,
+      "squad_status": "hidden",
+      "recent": [
+        { "row": 1, "legend": "Bangalore", "duration_s": 1248, "rp_delta": 349, "rp_after": 12264, "damage": 1481, "kills": 3, "teammates": null },
+        { "row": 2, "legend": "Bangalore", "duration_s": 430, "rp_delta": -48, "rp_after": 11915, "damage": 307, "kills": 0, "teammates": null },
+        { "row": 3, "legend": "Bangalore", "duration_s": 1268, "rp_delta": 47, "rp_after": 11963, "damage": 1405, "kills": 1, "teammates": null },
+        { "row": 4, "legend": "Bangalore", "duration_s": 483, "rp_delta": -31, "rp_after": 11916, "damage": 211, "kills": 0, "teammates": null },
+        { "row": 5, "legend": "Bangalore", "duration_s": 198, "rp_delta": -48, "rp_after": 11947, "damage": 75, "kills": 0, "teammates": null }
+      ]
+    }
+  ]
+}
